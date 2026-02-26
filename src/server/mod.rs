@@ -25,6 +25,7 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use lru::LruCache;
+use minify_html::{Cfg, minify};
 use static_files::{StaticFileConfig, serve_static};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
@@ -609,7 +610,7 @@ impl Server {
 
         // Execute the action
         let client_scheme = if is_tls { "https" } else { "http" };
-        let response = match self
+        let mut response = match self
             .execute_action(request, &result, peer_addr, client_scheme)
             .await
         {
@@ -621,6 +622,10 @@ impl Server {
                 resp.map(|body| body.map_err(|e| match e {}).boxed())
             }
         };
+
+        if result.minify.as_ref().map(|m| m.html).unwrap_or(false) {
+            response = Self::minify_html_response(response).await;
+        }
 
         Ok(response)
     }
@@ -833,6 +838,76 @@ impl Server {
             }
         }
     }
+
+    pub async fn minify_html_response<E>(
+        response: Response<BoxBody<Bytes, E>>,
+    ) -> Response<BoxBody<Bytes, E>>
+    where
+        E: std::fmt::Debug + Send + Sync + 'static,
+    {
+        let is_html = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/html"));
+
+        if !is_html {
+            return response;
+        }
+
+        if let Some(content_length) = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            if content_length > 5 * 1024 * 1024 {
+                debug!(
+                    "HTML response too large for minification ({} bytes)",
+                    content_length
+                );
+                return response;
+            }
+        }
+
+        let (mut parts, body) = response.into_parts();
+        match body.collect().await {
+            Ok(collected) => {
+                let bytes = collected.to_bytes();
+                let mut config = Cfg::new();
+                config.minify_css = true;
+                config.minify_js = true;
+
+                let minified = match std::panic::catch_unwind(|| minify(&bytes, &config)) {
+                    Ok(minified) => minified,
+                    Err(_) => {
+                        warn!("HTML minification panicked, returning original response body");
+                        bytes.to_vec()
+                    }
+                };
+
+                parts.headers.insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&minified.len().to_string()).unwrap(),
+                );
+
+                Response::from_parts(
+                    parts,
+                    Full::new(Bytes::from(minified))
+                        .map_err(|e| match e {})
+                        .boxed(),
+                )
+            }
+            Err(error) => {
+                warn!("Failed to read body for minification: {:?}", error);
+                let response = error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Failed to read body for minification",
+                );
+                response.map(|body| body.map_err(|e| match e {}).boxed())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -845,5 +920,96 @@ mod tests {
         assert_eq!(stats.requests.load(Ordering::Relaxed), 0);
         stats.requests.fetch_add(1, Ordering::Relaxed);
         assert_eq!(stats.requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_minify_html_response_success() {
+        let html_content = r#"
+            <!DOCTYPE html>
+            <html>
+                <head>
+                    <title>Test</title>
+                    <style>
+                        body {
+                            background-color: white;
+                        }
+                    </style>
+                </head>
+                <body>
+                    <h1>Hello World</h1>
+                </body>
+            </html>
+        "#;
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CONTENT_LENGTH, html_content.len().to_string())
+            .body(
+                Full::new(Bytes::from(html_content))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+            .unwrap();
+
+        let minified = Server::minify_html_response(response).await;
+
+        let content_length = minified
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body_bytes = minified.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body_bytes);
+
+        assert_eq!(content_length, body_bytes.len().to_string());
+        assert!(body_bytes.len() < html_content.len());
+        assert!(!body.contains("\n            <"));
+        assert!(body.contains("Hello World"));
+    }
+
+    #[tokio::test]
+    async fn test_minify_html_response_skip_non_html() {
+        let json_content = r#"{
+            "key": "value"
+        }"#;
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, json_content.len().to_string())
+            .body(
+                Full::new(Bytes::from(json_content))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+            .unwrap();
+
+        let response = Server::minify_html_response(response).await;
+        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
+
+        assert_eq!(body_bytes.len(), json_content.len());
+    }
+
+    #[tokio::test]
+    async fn test_minify_html_response_skip_too_large() {
+        let fake_large_content = "<html><body>Large</body></html>";
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html")
+            .header(header::CONTENT_LENGTH, (10 * 1024 * 1024).to_string())
+            .body(
+                Full::new(Bytes::from(fake_large_content))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+            .unwrap();
+
+        let response = Server::minify_html_response(response).await;
+        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
+
+        assert_eq!(body_bytes.len(), fake_large_content.len());
     }
 }

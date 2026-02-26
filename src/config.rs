@@ -206,6 +206,10 @@ pub struct Config {
     #[serde(default)]
     pub compress: OnOff,
 
+    /// Global minify setting
+    #[serde(default)]
+    pub minify: Option<MinifyConfig>,
+
     /// Request body size limit in bytes
     #[serde(default = "default_limit_request_body")]
     pub limit_request_body: u64,
@@ -694,6 +698,14 @@ pub struct HostConfig {
     pub header_merge: HeaderValue,
 }
 
+/// Minify configuration
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct MinifyConfig {
+    #[serde(default)]
+    pub html: bool,
+}
+
 /// Path configuration
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -733,6 +745,10 @@ pub struct PathConfig {
     /// Path-level HTTP Basic authentication settings
     #[serde(default, rename = "basic-auth")]
     pub basic_auth: Option<BasicAuthConfig>,
+
+    /// Minify configuration
+    #[serde(default)]
+    pub minify: Option<MinifyConfig>,
 
     /// Headers to set on response
     #[serde(default, rename = "header.set")]
@@ -928,6 +944,7 @@ pub struct ResolvedRoute {
     pub auth: Option<ResolvedBasicAuth>,
     /// Parsed expires value (None = not set, Some(None) = "off", Some(Some(secs)) = max-age)
     pub expires: Option<Option<u64>>,
+    pub minify: Option<MinifyConfig>,
 }
 
 /// Route action
@@ -1285,6 +1302,7 @@ impl Config {
                     proxy_headers,
                     auth: route_basic_auth,
                     expires: parse_expires(&path_config.expires),
+                    minify: path_config.minify.clone().or_else(|| self.minify.clone()),
                 });
             }
 

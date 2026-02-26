@@ -63,6 +63,10 @@ struct Args {
     /// Port for quick static server (default: 8080)
     #[arg(short = 'p', long = "port", default_value = "8080")]
     port: u16,
+
+    /// Enable HTML minification in quick static server mode
+    #[arg(long = "minify-html")]
+    minify_html: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -175,7 +179,7 @@ fn main() -> anyhow::Result<()> {
 
     // Quick static server mode
     if let Some(serve_dir) = args.serve_dir {
-        return run_quick_static_server(serve_dir, args.port, args.workers);
+        return run_quick_static_server(serve_dir, args.port, args.workers, args.minify_html);
     }
 
     // Load configuration
@@ -310,7 +314,12 @@ fn init_logging(level: &str, json: bool) -> anyhow::Result<()> {
 }
 
 /// Quick static file server mode - lightweight server without config file
-fn run_quick_static_server(dir: PathBuf, port: u16, workers: usize) -> anyhow::Result<()> {
+fn run_quick_static_server(
+    dir: PathBuf,
+    port: u16,
+    workers: usize,
+    minify_html: bool,
+) -> anyhow::Result<()> {
     use bytes::Bytes;
     use http::{Request, Response};
     use http_body_util::{BodyExt, Full};
@@ -398,6 +407,13 @@ fn run_quick_static_server(dir: PathBuf, port: u16, workers: usize) -> anyhow::R
                                     .unwrap()
                             }
                         };
+                        
+                        let response = if minify_html {
+                            server::Server::minify_html_response(response).await
+                        } else {
+                            response
+                        };
+                        
                         Ok::<_, Infallible>(response)
                     }
                 });

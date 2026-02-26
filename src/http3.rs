@@ -802,7 +802,7 @@ cjSBFnGNTJhEj8LnALVkOW7VG8cWB0fZ/M7X9qvB3R0u9RvOYl5E
             .body(())
             .unwrap();
 
-        let route = MatchResult {
+        let route = MatchResult { minify: None,
             action: RouteAction::Redirect {
                 url: "https://example.com/new-page".to_string(),
                 status: 301,
@@ -835,7 +835,7 @@ cjSBFnGNTJhEj8LnALVkOW7VG8cWB0fZ/M7X9qvB3R0u9RvOYl5E
             .body(())
             .unwrap();
 
-        let route = MatchResult {
+        let route = MatchResult { minify: None,
             action: RouteAction::Status,
             headers: HeaderRules::default(),
             proxy_headers: HeaderRules::default(),
@@ -867,7 +867,7 @@ cjSBFnGNTJhEj8LnALVkOW7VG8cWB0fZ/M7X9qvB3R0u9RvOYl5E
             .body(())
             .unwrap();
 
-        let route = MatchResult {
+        let route = MatchResult { minify: None,
             action: RouteAction::StaticFiles {
                 dir: temp_dir,
                 index: vec!["index.html".to_string()],
@@ -1025,7 +1025,7 @@ cjSBFnGNTJhEj8LnALVkOW7VG8cWB0fZ/M7X9qvB3R0u9RvOYl5E
             .unwrap();
 
         // Invalid upstream URL with malformed format
-        let route = MatchResult {
+        let route = MatchResult { minify: None,
             action: RouteAction::Proxy {
                 upstream: "not-a-valid-url".to_string(), // Invalid URL format
                 preserve_host: false,

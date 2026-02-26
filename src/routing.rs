@@ -4,7 +4,7 @@
 //! supporting exact matches, prefix matches, and the h2o-style
 //! longest-prefix-wins matching behavior.
 
-use crate::config::{HeaderRules, ResolvedBasicAuth, ResolvedHost, RouteAction};
+use crate::config::{HeaderRules, MinifyConfig, ResolvedBasicAuth, ResolvedHost, RouteAction};
 use ahash::AHashMap;
 use std::sync::Arc;
 use tracing::trace;
@@ -31,6 +31,8 @@ struct RouteEntry {
     auth: Option<ResolvedBasicAuth>,
     /// Expires setting (None = not set, Some(None) = off, Some(Some(secs)) = max-age)
     expires: Option<Option<u64>>,
+    /// Minify configuration
+    minify: Option<MinifyConfig>,
 }
 
 impl RouteMatcher {
@@ -46,6 +48,7 @@ impl RouteMatcher {
                 proxy_headers: r.proxy_headers.clone(),
                 auth: r.auth.clone(),
                 expires: r.expires,
+                minify: r.minify.clone(),
             })
             .collect();
 
@@ -69,6 +72,7 @@ impl RouteMatcher {
                     matched_path: route.path.clone(),
                     auth: route.auth.clone(),
                     expires: route.expires,
+                    minify: route.minify.clone(),
                 });
             }
         }
@@ -83,6 +87,7 @@ impl RouteMatcher {
                     matched_path: route.path.clone(),
                     auth: route.auth.clone(),
                     expires: route.expires,
+                    minify: route.minify.clone(),
                 });
             }
         }
@@ -139,6 +144,8 @@ pub struct MatchResult {
     pub auth: Option<ResolvedBasicAuth>,
     /// Expires setting (None = not set, Some(None) = off, Some(Some(secs)) = max-age)
     pub expires: Option<Option<u64>>,
+    /// Minify configuration
+    pub minify: Option<MinifyConfig>,
 }
 
 /// Global router managing all hosts
@@ -251,6 +258,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/api".to_string(),
@@ -262,6 +270,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/static".to_string(),
@@ -275,6 +284,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
             ],
             headers: HeaderRules::default(),
@@ -326,6 +336,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/w".to_string(),
@@ -337,6 +348,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/w/index.php".to_string(),
@@ -348,6 +360,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
             ],
             headers: HeaderRules::default(),
@@ -380,6 +393,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -407,6 +421,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/yolo/".to_string(),
@@ -420,6 +435,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
             ],
             headers: HeaderRules::default(),
@@ -459,6 +475,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -480,6 +497,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -515,6 +533,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/a".to_string(),
@@ -523,6 +542,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/a/b".to_string(),
@@ -531,6 +551,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/a/b/c".to_string(),
@@ -539,6 +560,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/a/b/c/d".to_string(),
@@ -547,6 +569,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
             ],
             headers: HeaderRules::default(),
@@ -579,6 +602,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/application".to_string(),
@@ -587,6 +611,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/apps".to_string(),
@@ -595,6 +620,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
             ],
             headers: HeaderRules::default(),
@@ -639,6 +665,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -660,6 +687,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -711,6 +739,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: host_headers,
         };
@@ -742,6 +771,7 @@ mod tests {
                 proxy_headers: proxy_headers.clone(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -770,6 +800,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -796,6 +827,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -821,6 +853,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -856,6 +889,7 @@ mod tests {
                 proxy_headers: HeaderRules::default(),
                 auth: None,
                 expires: None,
+                minify: None,
             }],
             headers: HeaderRules::default(),
         };
@@ -892,6 +926,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -916,6 +951,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -941,6 +977,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -968,6 +1005,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -985,6 +1023,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -1021,6 +1060,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -1038,6 +1078,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -1075,6 +1116,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/a/b/c".to_string(),
@@ -1083,6 +1125,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
                 ResolvedRoute {
                     path: "/a/b".to_string(),
@@ -1091,6 +1134,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 },
             ],
             headers: HeaderRules::default(),
@@ -1118,6 +1162,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -1132,6 +1177,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -1156,6 +1202,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -1204,6 +1251,7 @@ mod tests {
                         proxy_headers: HeaderRules::default(),
                         auth: None,
                         expires: None,
+                        minify: None,
                     },
                     ResolvedRoute {
                         path: "/public".to_string(),
@@ -1215,6 +1263,7 @@ mod tests {
                         proxy_headers: HeaderRules::default(),
                         auth: None,
                         expires: None,
+                        minify: None,
                     },
                 ],
                 headers: HeaderRules::default(),
@@ -1236,6 +1285,7 @@ mod tests {
                         proxy_headers: HeaderRules::default(),
                         auth: None,
                         expires: None,
+                        minify: None,
                     },
                     ResolvedRoute {
                         path: "/secret-admin".to_string(),
@@ -1247,6 +1297,7 @@ mod tests {
                         proxy_headers: HeaderRules::default(),
                         auth: None,
                         expires: None,
+                        minify: None,
                     },
                     ResolvedRoute {
                         path: "/log-ingest".to_string(),
@@ -1258,6 +1309,7 @@ mod tests {
                         proxy_headers: HeaderRules::default(),
                         auth: None,
                         expires: None,
+                        minify: None,
                     },
                 ],
                 headers: HeaderRules::default(),
@@ -1319,6 +1371,7 @@ mod tests {
                     proxy_headers: HeaderRules::default(),
                     auth: None,
                     expires: None,
+                    minify: None,
                 }],
                 headers: HeaderRules::default(),
             }),
@@ -1336,6 +1389,7 @@ mod tests {
                         proxy_headers: HeaderRules::default(),
                         auth: None,
                         expires: None,
+                        minify: None,
                     },
                     ResolvedRoute {
                         path: "/private".to_string(),
@@ -1344,6 +1398,7 @@ mod tests {
                         proxy_headers: HeaderRules::default(),
                         auth: None,
                         expires: None,
+                        minify: None,
                     },
                 ],
                 headers: HeaderRules::default(),

@@ -2509,6 +2509,7 @@ static EMPTY_PATH: PathConfig = PathConfig {
     proxy_reverse_url: None,
     proxy_preserve_host: None,
     basic_auth: None,
+    minify: None,
     header_set: HeaderValue(Vec::new()),
     header_setifempty: HeaderValue(Vec::new()),
     header_unset: HeaderValue(Vec::new()),
@@ -2668,7 +2669,11 @@ fn set_optional_basic_auth_enabled(auth: &mut Option<BasicAuthConfig>, value: St
 
 fn set_basic_auth_users(auth: &mut BasicAuthConfig, value: &str) {
     auth.users.clear();
-    for pair in value.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+    for pair in value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
         if let Some((user, password)) = pair.split_once(':') {
             let user = user.trim();
             if !user.is_empty() {
