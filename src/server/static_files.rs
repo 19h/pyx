@@ -454,7 +454,15 @@ fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort
     let mut rows = String::new();
     for entry in entries {
         let icon = if entry.is_dir { "📁" } else { get_file_icon(&entry.name) };
-        let href = format!("{}{}{}", base_path, html_escape(&entry.name), if entry.is_dir { "/" } else { "" });
+        // The href must be a valid URL: percent-encode the filename (RFC 3986),
+        // then HTML-escape for the attribute context. The visible name below is
+        // only HTML-escaped, never percent-encoded.
+        let href = html_escape(&format!(
+            "{}{}{}",
+            base_path,
+            percent_encode_segment(&entry.name),
+            if entry.is_dir { "/" } else { "" }
+        ));
         let size = if entry.is_dir { "-".to_string() } else { format_size(entry.size) };
         let modified = entry.modified.map(format_time).unwrap_or_else(|| "-".to_string());
         let class = if entry.is_dir { "entry dir" } else { "entry file" };
@@ -589,40 +597,49 @@ fn strip_prefix<'a>(path: &'a str, prefix: &str) -> &'a str {
 }
 
 fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileError> {
-    // Decode URL
-    let decoded = urlencoding_decode(request_path)?;
+    // Split the *raw* (still percent-encoded) path on '/' and decode each segment
+    // individually. Per RFC 3986, '/' is the only path delimiter, so a
+    // percent-encoded slash ("%2F") is a literal character within a segment, not a
+    // separator. Decoding per-segment (rather than decoding the whole path and
+    // then splitting) preserves that distinction the way a compliant server does.
+    let mut segments: Vec<String> = Vec::new();
 
-    // Check for null bytes after decoding
-    if decoded.contains('\0') {
-        return Err(StaticFileError::Forbidden);
-    }
+    for raw_segment in request_path.split('/') {
+        let segment = urlencoding_decode(raw_segment)?;
 
-    // Check for Windows path separators
-    if decoded.contains('\\') {
-        return Err(StaticFileError::Forbidden);
-    }
-
-    // Remove leading slash and normalize
-    let cleaned = decoded.trim_start_matches('/');
-
-    // Build path
-    let mut path = root.to_path_buf();
-
-    for component in cleaned.split('/') {
-        match component {
+        match segment.as_str() {
+            // Empty (a collapsed "//") or "." current-directory segment: drop it.
             "" | "." => continue,
+            // Dot-segment removal (RFC 3986 §5.2.4): a ".." pops the previous
+            // segment. If there is nothing to pop, the path would escape the root
+            // — that, and only that, is forbidden. Internal traversal that stays
+            // within the root (e.g. "/a/b/../c") normalizes to "/a/c" and is served.
             ".." => {
-                // Prevent directory traversal
-                return Err(StaticFileError::Forbidden);
-            }
-            c => {
-                // Additional traversal attempt detection
-                if c.contains("..") {
+                if segments.pop().is_none() {
                     return Err(StaticFileError::Forbidden);
                 }
-                path.push(c);
+            }
+            _ => {
+                // Reject null bytes (would truncate the path at the OS layer).
+                if segment.contains('\0') {
+                    return Err(StaticFileError::Forbidden);
+                }
+                // A decoded segment must not itself contain a path separator. This
+                // can only arise from an encoded slash/backslash ("%2F"/"%5C");
+                // honoring it would let one segment span directory boundaries.
+                // Such characters are never valid in a single filename component.
+                if segment.contains('/') || segment.contains('\\') {
+                    return Err(StaticFileError::Forbidden);
+                }
+                segments.push(segment);
             }
         }
+    }
+
+    // Build path from the sanitized segments.
+    let mut path = root.to_path_buf();
+    for segment in &segments {
+        path.push(segment);
     }
 
     // Canonicalize the root to get absolute path and resolve symlinks
@@ -655,6 +672,12 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
 }
 
 /// URL decoding with proper UTF-8 support
+///
+/// Decodes percent-escapes only. Note that `+` is intentionally NOT decoded to a
+/// space here: in a URL *path* `+` is a literal plus sign. The `+`-as-space rule
+/// applies solely to `application/x-www-form-urlencoded` data (i.e. query strings),
+/// never to path segments. Treating `+` as space made files whose names contain a
+/// literal `+` (e.g. `notes+draft.txt`) unreachable.
 fn urlencoding_decode(input: &str) -> Result<String, StaticFileError> {
     let mut bytes = Vec::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -671,8 +694,6 @@ fn urlencoding_decode(input: &str) -> Result<String, StaticFileError> {
             // Invalid escape, keep as-is
             bytes.push(b'%');
             bytes.extend(hex.as_bytes());
-        } else if c == '+' {
-            bytes.push(b' ');
         } else {
             // For ASCII chars, just push the byte
             // For non-ASCII chars (already UTF-8), push all bytes
@@ -684,6 +705,29 @@ fn urlencoding_decode(input: &str) -> Result<String, StaticFileError> {
 
     // Use strict UTF-8 validation instead of lossy conversion
     String::from_utf8(bytes).map_err(|_| StaticFileError::Forbidden)
+}
+
+/// Percent-encode a single path segment for safe inclusion in a URL (RFC 3986).
+///
+/// Encodes every byte except the "unreserved" set (ALPHA / DIGIT / `-` `.` `_` `~`).
+/// This is what a compliant directory index does so that filenames containing
+/// spaces, `?`, `#`, `+`, `&`, or non-ASCII bytes produce working links.
+fn percent_encode_segment(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+        }
+    }
+    out
 }
 
 /// Find an index file in a directory
@@ -1019,6 +1063,72 @@ mod tests {
         assert!(path.ends_with("test.html"));
     }
 
+    #[test]
+    fn test_resolve_path_internal_dotdot_normalized() {
+        // Internal ".." that stays within the root must normalize and resolve,
+        // exactly as a compliant server does — not be rejected.
+        let temp_dir = std::env::temp_dir();
+        let path = resolve_path(&temp_dir, "/a/b/../c/file.html").unwrap();
+        assert!(path.starts_with(&temp_dir));
+        assert!(path.ends_with("a/c/file.html"));
+    }
+
+    #[test]
+    fn test_resolve_path_filename_with_double_dots() {
+        // A filename that merely *contains* ".." (not a ".." segment) is legal and
+        // must remain reachable.
+        let temp_dir = std::env::temp_dir();
+        let path = resolve_path(&temp_dir, "/release..notes.txt").unwrap();
+        assert!(path.ends_with("release..notes.txt"));
+
+        let path = resolve_path(&temp_dir, "/v1..2/archive..tar.gz").unwrap();
+        assert!(path.ends_with("v1..2/archive..tar.gz"));
+    }
+
+    #[test]
+    fn test_resolve_path_filename_with_plus_and_special() {
+        // Files whose names contain '+', '&', '@', spaces, etc. must resolve.
+        let temp_dir = std::env::temp_dir();
+        assert!(resolve_path(&temp_dir, "/notes+draft.txt").unwrap().ends_with("notes+draft.txt"));
+        assert!(resolve_path(&temp_dir, "/C%2B%2B.txt").unwrap().ends_with("C++.txt"));
+        assert!(resolve_path(&temp_dir, "/a%20b.txt").unwrap().ends_with("a b.txt"));
+        assert!(resolve_path(&temp_dir, "/q%26a.txt").unwrap().ends_with("q&a.txt"));
+    }
+
+    #[test]
+    fn test_resolve_path_encoded_slash_rejected() {
+        // A percent-encoded slash is a literal within a segment, never a separator.
+        // Since '/' cannot appear in a single filename component, it is rejected
+        // rather than allowed to span directory boundaries.
+        let temp_dir = std::env::temp_dir();
+        assert!(resolve_path(&temp_dir, "/foo%2Fbar").is_err());
+        assert!(resolve_path(&temp_dir, "/foo%5Cbar").is_err());
+    }
+
+    #[test]
+    fn test_resolve_path_encoded_null_rejected() {
+        let temp_dir = std::env::temp_dir();
+        assert!(resolve_path(&temp_dir, "/foo%00bar").is_err());
+    }
+
+    // =====================================================================
+    // percent_encode_segment tests
+    // =====================================================================
+
+    #[test]
+    fn test_percent_encode_segment() {
+        // Unreserved characters pass through untouched.
+        assert_eq!(percent_encode_segment("file-name_1.0~v.txt"), "file-name_1.0~v.txt");
+        // Reserved / unsafe characters get encoded.
+        assert_eq!(percent_encode_segment("a b.txt"), "a%20b.txt");
+        assert_eq!(percent_encode_segment("c++.txt"), "c%2B%2B.txt");
+        assert_eq!(percent_encode_segment("q&a"), "q%26a");
+        assert_eq!(percent_encode_segment("a?b#c"), "a%3Fb%23c");
+        // Round-trips through the decoder.
+        let name = "weird +&#?% name.txt";
+        assert_eq!(urlencoding_decode(&percent_encode_segment(name)).unwrap(), name);
+    }
+
     // =====================================================================
     // urlencoding_decode tests
     // =====================================================================
@@ -1026,7 +1136,12 @@ mod tests {
     #[test]
     fn test_url_decode() {
         assert_eq!(urlencoding_decode("/path%20with%20spaces").unwrap(), "/path with spaces");
-        assert_eq!(urlencoding_decode("/path+with+plus").unwrap(), "/path with plus");
+        // In a URL path, '+' is a literal plus, NOT a space (only query strings
+        // use '+' for space). Files named with '+' must remain reachable.
+        assert_eq!(urlencoding_decode("/path+with+plus").unwrap(), "/path+with+plus");
+        assert_eq!(urlencoding_decode("/notes+draft.txt").unwrap(), "/notes+draft.txt");
+        // An explicit space is still produced via %20.
+        assert_eq!(urlencoding_decode("/C%2B%2B.txt").unwrap(), "/C++.txt");
     }
 
     #[test]
@@ -1881,7 +1996,8 @@ mod tests {
     #[test]
     fn test_urlencoding_decode_spaces() {
         assert_eq!(urlencoding_decode("hello%20world").unwrap(), "hello world");
-        assert_eq!(urlencoding_decode("hello+world").unwrap(), "hello world");
+        // '+' is a literal plus in a URL path, not a space.
+        assert_eq!(urlencoding_decode("hello+world").unwrap(), "hello+world");
     }
 
     #[test]
