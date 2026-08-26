@@ -437,15 +437,22 @@ fn html_escape(s: &str) -> String {
 }
 
 fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort_dir: SortDir) -> String {
-    let path_display = html_escape(path);
-    let base_path = if path.ends_with('/') { path.to_string() } else { format!("{}/", path) };
+    // Decode the request path (which may be mixed-encoded: `Peter's%20things`
+    // vs `Peter%27s%20things`) into filesystem names, then re-encode every
+    // segment when building hrefs. Using the raw URI as a prefix left
+    // apostrophes/`+`/`&` unencoded; html_escape then turned `'` into `&#39;`,
+    // and the `#` in that entity is a URL fragment terminator.
+    let segments = decode_path_segments(path);
+    let path_display = html_escape(&if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    });
 
-    // Build parent link
-    let parent_link = if path != "/" {
-        let parent = path.trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
-        let parent = if parent.is_empty() { "/" } else { parent };
+    let parent_link = if !segments.is_empty() {
+        let parent_href = encode_absolute_path(&segments[..segments.len() - 1], false);
         format!(r#"<a href="{}" class="entry parent"><span class="icon">⬆</span><span class="name">..</span><span class="size"></span><span class="modified"></span></a>"#,
-            html_escape(parent))
+            html_escape(&parent_href))
     } else {
         String::new()
     };
@@ -454,15 +461,11 @@ fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort
     let mut rows = String::new();
     for entry in entries {
         let icon = if entry.is_dir { "📁" } else { get_file_icon(&entry.name) };
-        // The href must be a valid URL: percent-encode the filename (RFC 3986),
-        // then HTML-escape for the attribute context. The visible name below is
-        // only HTML-escaped, never percent-encoded.
-        let href = html_escape(&format!(
-            "{}{}{}",
-            base_path,
-            percent_encode_segment(&entry.name),
-            if entry.is_dir { "/" } else { "" }
-        ));
+        let mut child_segments = segments.clone();
+        child_segments.push(entry.name.clone());
+        // Percent-encode every segment (RFC 3986), then HTML-escape the href
+        // for the attribute context. The visible name is only HTML-escaped.
+        let href = html_escape(&encode_absolute_path(&child_segments, entry.is_dir));
         let size = if entry.is_dir { "-".to_string() } else { format_size(entry.size) };
         let modified = entry.modified.map(format_time).unwrap_or_else(|| "-".to_string());
         let class = if entry.is_dir { "entry dir" } else { "entry file" };
@@ -624,11 +627,16 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
                 if segment.contains('\0') {
                     return Err(StaticFileError::Forbidden);
                 }
-                // A decoded segment must not itself contain a path separator. This
-                // can only arise from an encoded slash/backslash ("%2F"/"%5C");
-                // honoring it would let one segment span directory boundaries.
-                // Such characters are never valid in a single filename component.
-                if segment.contains('/') || segment.contains('\\') {
+                // A decoded `/` is never a single filename component; it can only
+                // arrive as `%2F` and would span directory boundaries.
+                if segment.contains('/') {
+                    return Err(StaticFileError::Forbidden);
+                }
+                // Backslash is a path separator on Windows, but a legal filename
+                // byte on Unix. Rejecting `%5C` on Linux made files like `foo\bar`
+                // show up in the listing and then 403 on click.
+                #[cfg(windows)]
+                if segment.contains('\\') {
                     return Err(StaticFileError::Forbidden);
                 }
                 segments.push(segment);
@@ -705,6 +713,40 @@ fn urlencoding_decode(input: &str) -> Result<String, StaticFileError> {
 
     // Use strict UTF-8 validation instead of lossy conversion
     String::from_utf8(bytes).map_err(|_| StaticFileError::Forbidden)
+}
+
+/// Decode each `/`-separated segment of a request path.
+///
+/// The URI path may mix encodings (`Peter's%20things` vs `Peter%27s%20things`)
+/// because `'` and `+` are allowed unencoded in RFC 3986 paths. Decoding per
+/// segment yields the filesystem names we then re-encode for hrefs.
+fn decode_path_segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| urlencoding_decode(s).unwrap_or_else(|_| s.to_string()))
+        .collect()
+}
+
+/// Build an absolute URL path from decoded path/filename segments.
+///
+/// Every segment is percent-encoded so the result never contains raw spaces,
+/// apostrophes, `+`, `&`, `#`, or `?`. Callers must not pass already-encoded
+/// segments (decode first) or `%` itself will be double-encoded.
+fn encode_absolute_path(segments: &[String], trailing_slash: bool) -> String {
+    if segments.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = String::from("/");
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&percent_encode_segment(seg));
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    out
 }
 
 /// Percent-encode a single path segment for safe inclusion in a URL (RFC 3986).
@@ -1096,13 +1138,50 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_path_apostrophe_folder_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Peter's things");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("note.txt"), "hi").unwrap();
+
+        let encoded = percent_encode_segment("Peter's things");
+        assert_eq!(encoded, "Peter%27s%20things");
+
+        for request in [
+            "/Peter%27s%20things",
+            "/Peter%27s%20things/",
+            "/Peter's%20things",
+            "/Peter's%20things/",
+            &format!("/{}/note.txt", encoded),
+        ] {
+            let path = resolve_path(tmp.path(), request)
+                .unwrap_or_else(|e| panic!("resolve_path({request:?}) failed: {e}"));
+            assert!(
+                path.starts_with(&folder) || path == folder || path.ends_with("note.txt"),
+                "resolve_path({request:?}) = {path:?}, expected under {folder:?}"
+            );
+            assert!(
+                std::fs::metadata(&path).is_ok(),
+                "resolved path {path:?} from {request:?} does not exist"
+            );
+        }
+    }
+
+    #[test]
     fn test_resolve_path_encoded_slash_rejected() {
         // A percent-encoded slash is a literal within a segment, never a separator.
         // Since '/' cannot appear in a single filename component, it is rejected
         // rather than allowed to span directory boundaries.
         let temp_dir = std::env::temp_dir();
         assert!(resolve_path(&temp_dir, "/foo%2Fbar").is_err());
+        #[cfg(windows)]
         assert!(resolve_path(&temp_dir, "/foo%5Cbar").is_err());
+        #[cfg(not(windows))]
+        assert!(
+            resolve_path(&temp_dir, "/foo%5Cbar")
+                .unwrap()
+                .ends_with("foo\\bar")
+        );
     }
 
     #[test]
@@ -1127,6 +1206,30 @@ mod tests {
         // Round-trips through the decoder.
         let name = "weird +&#?% name.txt";
         assert_eq!(urlencoding_decode(&percent_encode_segment(name)).unwrap(), name);
+        assert_eq!(percent_encode_segment("Peter's things"), "Peter%27s%20things");
+    }
+
+    #[test]
+    fn test_encode_absolute_path_normalizes_mixed_encoding() {
+        // A request path may contain a literal apostrophe (allowed in RFC 3986)
+        // plus `%20` for the space. Re-encoding must produce a fully encoded
+        // href — never `&#39;`, which would introduce a `#` fragment.
+        let segments = decode_path_segments("/Peter's%20things");
+        assert_eq!(segments, vec!["Peter's things".to_string()]);
+        assert_eq!(
+            encode_absolute_path(&segments, true),
+            "/Peter%27s%20things/"
+        );
+
+        let segments = decode_path_segments("/C++%20stuff");
+        assert_eq!(segments, vec!["C++ stuff".to_string()]);
+        assert_eq!(encode_absolute_path(&segments, true), "/C%2B%2B%20stuff/");
+
+        let segments = decode_path_segments("/Peter%27s%20things/note.txt");
+        assert_eq!(
+            encode_absolute_path(&segments, false),
+            "/Peter%27s%20things/note.txt"
+        );
     }
 
     // =====================================================================
@@ -1824,6 +1927,405 @@ mod tests {
         let html_sub = render_directory_html("/foo/bar", &entries, SortBy::Name, SortDir::Asc);
         assert!(html_sub.contains("class=\"entry parent\""));
         assert!(html_sub.contains("href=\"/foo\""));
+    }
+
+    #[test]
+    fn test_render_directory_html_encodes_special_chars_in_base_path() {
+        let entries = vec![
+            DirEntry { name: "note.txt".to_string(), is_dir: false, size: 4, modified: None },
+            DirEntry { name: "more+stuff".to_string(), is_dir: true, size: 0, modified: None },
+        ];
+
+        // Mixed encoding in the current path (literal `'`, encoded space) must
+        // still produce fully percent-encoded hrefs. `&#39;` is not acceptable:
+        // the `#` starts a URL fragment.
+        for current in ["/Peter's%20things", "/Peter's%20things/", "/Peter%27s%20things/"] {
+            let html = render_directory_html(current, &entries, SortBy::Name, SortDir::Asc);
+            assert!(
+                html.contains("href=\"/Peter%27s%20things/note.txt\""),
+                "missing encoded file href in listing of {current}: {html}"
+            );
+            assert!(
+                html.contains("href=\"/Peter%27s%20things/more%2Bstuff/\""),
+                "missing encoded dir href in listing of {current}: {html}"
+            );
+            for href in extract_hrefs(&html) {
+                assert!(
+                    !href.contains("&#"),
+                    "href must be percent-encoded, not HTML-entity-encoded: {href}"
+                );
+                assert!(
+                    !href.contains('\''),
+                    "href must not contain a raw apostrophe: {href}"
+                );
+            }
+            assert!(
+                html.contains("href=\"/\""),
+                "parent link should be root for {current}"
+            );
+        }
+    }
+
+    fn extract_hrefs(html: &str) -> Vec<String> {
+        let mut hrefs = Vec::new();
+        let mut rest = html;
+        while let Some(i) = rest.find("href=\"") {
+            rest = &rest[i + 6..];
+            if let Some(end) = rest.find('"') {
+                hrefs.push(rest[..end].to_string());
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        hrefs
+    }
+
+    async fn collect_body(
+        response: Response<BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>>,
+    ) -> String {
+        let bytes = response.into_body().collect().await.expect("body").to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("utf8 body")
+    }
+
+    #[tokio::test]
+    async fn test_serve_reserved_and_unicode_names_roundtrip() {
+        // Every RFC 3986 reserved/unwise character plus a few Unicode names.
+        // Listing hrefs must percent-encode them; following those hrefs must
+        // find the real file. `/` and NUL cannot appear in a Unix filename.
+        let names = [
+            "space name.txt",
+            "Peter's things",
+            "C++ stuff",
+            "q&a",
+            "a=b",
+            "foo@bar",
+            "Special:Search",
+            "semi;colon",
+            "bang!yes",
+            "dollar$sign",
+            "comma,sep",
+            "star*glob",
+            "(parens)",
+            "[brackets]",
+            "{braces}",
+            "caret^hat",
+            "pipe|pipe",
+            "backtick`tick",
+            "quote\"mark",
+            "hash#tag",
+            "query?x=1",
+            "less<than",
+            "greater>than",
+            "100% off",
+            "foo\\bar",
+            "tilde~ok",
+            "café",
+            "日本語",
+            "😀 emoji",
+            "Peter\u{2019}s things", // U+2019 right single quotation mark
+            "nbsp\u{00a0}name",
+        ];
+
+        let tmp = tempfile::tempdir().unwrap();
+        for name in names {
+            tokio::fs::write(tmp.path().join(name), name.as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("create {name:?}: {e}"));
+        }
+
+        let config = StaticFileConfig {
+            root: tmp.path().to_path_buf(),
+            index: vec![],
+            send_gzip: false,
+            dirlisting: true,
+            prefix: "/".to_string(),
+        };
+
+        let listing = serve_static(
+            &Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            &config,
+        )
+        .await
+        .expect("listing");
+        let html = collect_body(listing).await;
+        let hrefs = extract_hrefs(&html);
+
+        for name in names {
+            let expected = format!("/{}", percent_encode_segment(name));
+            assert!(
+                hrefs.iter().any(|h| h == &expected),
+                "listing missing href {expected} for {name:?}; hrefs={hrefs:?}"
+            );
+            assert!(
+                hrefs.iter().filter(|h| h == &&expected).all(|h| !h.contains('?') || h.contains("%3F")),
+                "unencoded ? in href for {name:?}"
+            );
+
+            let response = serve_static(
+                &Request::builder()
+                    .method(Method::GET)
+                    .uri(expected.as_str())
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                &config,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("GET {expected} ({name:?}) failed: {e}"));
+            assert_eq!(response.status(), StatusCode::OK, "GET {expected} ({name:?})");
+        }
+
+        for href in &hrefs {
+            if href.starts_with('?') {
+                continue;
+            }
+            assert!(!href.contains('#'), "href fragment leak: {href}");
+            assert!(!href.contains('?'), "href query leak: {href}");
+            assert!(!href.contains(' '), "href space leak: {href}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_serve_apostrophe_and_plus_folder_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peters = tmp.path().join("Peter's things");
+        tokio::fs::create_dir(&peters).await.unwrap();
+        tokio::fs::write(peters.join("note.txt"), "hello apostrophe").await.unwrap();
+
+        let plus_dir = tmp.path().join("C++ stuff");
+        tokio::fs::create_dir(&plus_dir).await.unwrap();
+        tokio::fs::write(plus_dir.join("main.cpp"), "int main(){}").await.unwrap();
+
+        tokio::fs::write(tmp.path().join("notes+draft.txt"), "plus file").await.unwrap();
+
+        let config = StaticFileConfig {
+            root: tmp.path().to_path_buf(),
+            index: vec![],
+            send_gzip: false,
+            dirlisting: true,
+            prefix: "/".to_string(),
+        };
+
+        let listing = serve_static(
+            &Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            &config,
+        )
+        .await
+        .expect("root listing");
+        assert_eq!(listing.status(), StatusCode::OK);
+        let html = collect_body(listing).await;
+        assert!(
+            html.contains("Peter%27s%20things"),
+            "listing should percent-encode apostrophe+space: {html}"
+        );
+        assert!(
+            html.contains("C%2B%2B%20stuff"),
+            "listing should percent-encode plus: {html}"
+        );
+        assert!(
+            html.contains("notes%2Bdraft.txt"),
+            "listing should percent-encode plus in filename: {html}"
+        );
+
+        for uri in [
+            "/Peter%27s%20things/",
+            "/Peter's%20things/",
+            "/Peter%27s%20things/note.txt",
+            "/C%2B%2B%20stuff/",
+            "/C++%20stuff/",
+            "/notes+draft.txt",
+            "/notes%2Bdraft.txt",
+        ] {
+            let response = serve_static(
+                &Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                &config,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("GET {uri} failed: {e}"));
+            assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+        }
+
+        // Nested listing of a folder whose URI still has a raw apostrophe
+        // (browsers often leave `'` unencoded). Hrefs must be followable
+        // without HTML-entity decoding.
+        let inner = serve_static(
+            &Request::builder()
+                .method(Method::GET)
+                .uri("/Peter's%20things/")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            &config,
+        )
+        .await
+        .expect("inner listing");
+        let inner_html = collect_body(inner).await;
+        let hrefs = extract_hrefs(&inner_html);
+        for href in &hrefs {
+            assert!(
+                !href.contains("&#") && !href.contains('\''),
+                "nested listing href must be percent-encoded: {href}"
+            );
+        }
+        let note_href = hrefs
+            .iter()
+            .find(|h| h.contains("note.txt"))
+            .unwrap_or_else(|| panic!("note.txt href missing from {hrefs:?}"));
+        assert_eq!(note_href, "/Peter%27s%20things/note.txt");
+        let file_response = serve_static(
+            &Request::builder()
+                .method(Method::GET)
+                .uri(note_href.as_str())
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            &config,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("follow {note_href} failed: {e}"));
+        assert_eq!(file_response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_serve_special_names_under_route_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Peter's things");
+        tokio::fs::create_dir(&folder).await.unwrap();
+        tokio::fs::write(folder.join("note.txt"), "hi").await.unwrap();
+
+        let config = StaticFileConfig {
+            root: tmp.path().to_path_buf(),
+            index: vec![],
+            send_gzip: false,
+            dirlisting: true,
+            prefix: "/files/".to_string(),
+        };
+
+        let listing = serve_static(
+            &Request::builder()
+                .method(Method::GET)
+                .uri("/files/")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            &config,
+        )
+        .await
+        .expect("prefixed listing");
+        let html = collect_body(listing).await;
+        assert!(html.contains("href=\"/files/Peter%27s%20things/\""), "{html}");
+
+        let inner = serve_static(
+            &Request::builder()
+                .method(Method::GET)
+                .uri("/files/Peter%27s%20things/")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            &config,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("prefixed folder lookup failed: {e}"));
+        assert_eq!(inner.status(), StatusCode::OK);
+        let inner_html = collect_body(inner).await;
+        assert!(inner_html.contains("href=\"/files/Peter%27s%20things/note.txt\""), "{inner_html}");
+    }
+
+    #[tokio::test]
+    async fn test_http1_special_char_folder_lookup() {
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Peter's things");
+        tokio::fs::create_dir(&folder).await.unwrap();
+        tokio::fs::write(folder.join("note.txt"), "from-http").await.unwrap();
+        tokio::fs::create_dir(tmp.path().join("C++ stuff")).await.unwrap();
+
+        let config = std::sync::Arc::new(StaticFileConfig {
+            root: tmp.path().to_path_buf(),
+            index: vec![],
+            send_gzip: false,
+            dirlisting: true,
+            prefix: "/".to_string(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let config = std::sync::Arc::clone(&config);
+                tokio::spawn(async move {
+                    let service = service_fn(move |req| {
+                        let config = std::sync::Arc::clone(&config);
+                        async move {
+                            let response = match serve_static(&req, &config).await {
+                                Ok(resp) => resp,
+                                Err(e) => Response::builder()
+                                    .status(e.status_code())
+                                    .body(
+                                        Full::new(Bytes::from(e.to_string()))
+                                            .map_err(|e| match e {})
+                                            .boxed(),
+                                    )
+                                    .unwrap(),
+                            };
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        async fn raw_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let status = text
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (status, text)
+        }
+
+        let (status, body) = raw_get(addr, "/").await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Peter%27s%20things"), "{body}");
+        assert!(body.contains("C%2B%2B%20stuff"), "{body}");
+
+        for path in [
+            "/Peter%27s%20things/",
+            "/Peter's%20things/",
+            "/Peter%27s%20things/note.txt",
+            "/C%2B%2B%20stuff/",
+        ] {
+            let (status, body) = raw_get(addr, path).await;
+            assert_eq!(status, 200, "GET {path} -> {status}\n{body}");
+        }
     }
 
     #[tokio::test]
