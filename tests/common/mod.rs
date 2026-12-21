@@ -427,3 +427,142 @@ pub fn served_cert(
     }
     Ok(tls.peer_certificates().unwrap()[0].to_vec())
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Without TLS, so that the target reaches pyx exactly as written
+    Http1,
+    Http2,
+    Http3,
+}
+
+pub const PROTOCOLS: [Protocol; 3] = [Protocol::Http1, Protocol::Http2, Protocol::Http3];
+
+type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
+
+/// One client connection, usable for many requests.
+#[derive(Clone)]
+pub enum Client {
+    Http1 { port: u16, name: String },
+    Http2 { authority: String, sender: hyper::client::conn::http2::SendRequest<pyx::Body> },
+    Http3 { authority: String, sender: H3Sender, _endpoint: quinn::Endpoint },
+}
+
+impl Client {
+    /// Connect to a site whose certificate is not checked.
+    pub async fn connect(protocol: Protocol, port: u16, name: &str) -> Self {
+        let tls = trusting_client(rustls::DEFAULT_VERSIONS);
+        match protocol {
+            Protocol::Http1 => Self::Http1 { port, name: name.to_string() },
+            Protocol::Http2 => Self::http2(tls, port, name).await,
+            Protocol::Http3 => {
+                Self::http3(trusting_client(&[&rustls::version::TLS13]), port, name).await
+            }
+        }
+    }
+
+    pub async fn http2(mut tls: rustls::ClientConfig, port: u16, name: &str) -> Self {
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(addr(port)).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(name.to_string().try_into().unwrap(), tcp)
+            .await
+            .expect("TLS handshake");
+        let (sender, connection) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        Self::Http2 { authority: format!("{name}:{port}"), sender }
+    }
+
+    pub async fn http3(mut tls: rustls::ClientConfig, port: u16, name: &str) -> Self {
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut endpoint = quinn::Endpoint::client(addr(0)).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+        let connection = endpoint.connect(addr(port), name).unwrap().await.expect("QUIC handshake");
+        let (mut driver, sender) =
+            h3::client::new(h3_quinn::Connection::new(connection)).await.unwrap();
+        tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+        Self::Http3 { authority: format!("{name}:{port}"), sender, _endpoint: endpoint }
+    }
+
+    pub async fn get(&self, target: &str) -> Reply {
+        self.send("GET", target, &[], b"").await.expect("incomplete response")
+    }
+
+    /// None if the response was cut short.
+    pub async fn send(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Option<Reply> {
+        let build = |authority: &str| {
+            let uri = http::Uri::builder()
+                .scheme("https")
+                .authority(authority)
+                .path_and_query(target)
+                .build()
+                .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            let mut request = http::Request::builder().method(method).uri(uri);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            request
+        };
+        match self {
+            Self::Http1 { port, name } => {
+                let mut extra: String =
+                    headers.iter().map(|(n, v)| format!("{n}: {v}\r\n")).collect();
+                if !body.is_empty() {
+                    extra.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                }
+                let (port, method, target) = (*port, method.to_string(), target.to_string());
+                let (host, body) = (format!("{name}:{port}"), body.to_vec());
+                tokio::task::spawn_blocking(move || {
+                    request(port, &method, &target, &host, &extra, &body)
+                })
+                .await
+                .ok()
+            }
+            Self::Http2 { authority, sender } => {
+                use http_body_util::BodyExt;
+                let body = pyx::full_body(bytes::Bytes::copy_from_slice(body));
+                let mut sender = sender.clone();
+                sender.ready().await.ok()?;
+                let response = sender.send_request(build(authority).body(body).unwrap()).await.ok()?;
+                let (parts, body) = response.into_parts();
+                let body = body.collect().await.ok()?.to_bytes().to_vec();
+                Some(reply(parts.status, &parts.headers, body))
+            }
+            Self::Http3 { authority, sender, .. } => {
+                use bytes::Buf;
+                let request = build(authority).body(()).unwrap();
+                let mut stream = sender.clone().send_request(request).await.ok()?;
+                if !body.is_empty() {
+                    let _ = stream.send_data(bytes::Bytes::copy_from_slice(body)).await;
+                }
+                let _ = stream.finish().await;
+                let response = stream.recv_response().await.ok()?;
+                let mut out = Vec::new();
+                while let Some(mut data) = stream.recv_data().await.ok()? {
+                    out.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+                }
+                Some(reply(response.status(), response.headers(), out))
+            }
+        }
+    }
+}
+
+fn reply(status: http::StatusCode, headers: &http::HeaderMap, body: Vec<u8>) -> Reply {
+    let headers = headers
+        .iter()
+        .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
+    Reply { status: status.as_u16(), headers, body }
+}

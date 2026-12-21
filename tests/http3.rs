@@ -1,6 +1,5 @@
 //! HTTP/3 end to end, with a real QUIC client.
 mod common;
-use bytes::{Buf, Bytes};
 use common::*;
 use rustls::pki_types::CertificateDer;
 use std::sync::Arc;
@@ -63,44 +62,12 @@ impl Site {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(der.clone())).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
-
-        let conn = endpoint.connect(addr(self.port), name).unwrap().await.expect("QUIC handshake");
-        let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
-        tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
-
-        let request = http::Request::builder()
-            .method(method)
-            .uri(format!("https://{name}:{}{path}", self.port))
-            .body(())
-            .unwrap();
-        let mut stream = send.send_request(request).await.unwrap();
-        if !body.is_empty() {
-            let _ = stream.send_data(Bytes::copy_from_slice(body)).await;
-        }
-        let _ = stream.finish().await;
-        let response = stream.recv_response().await.ok()?;
-        let mut out = Vec::new();
-        while let Some(mut data) = stream.recv_data().await.ok()? {
-            out.extend_from_slice(&data.copy_to_bytes(data.remaining()));
-        }
-        Some(Reply {
-            status: response.status().as_u16(),
-            headers: response
-                .headers()
-                .iter()
-                .map(|(n, v)| (n.to_string(), v.to_str().unwrap().to_string()))
-                .collect(),
-            body: out,
-        })
+        Client::http3(tls, self.port, name).await.send(method, path, &[], body).await
     }
 }
 

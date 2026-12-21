@@ -9,6 +9,7 @@
 
 use crate::config::HeaderRules;
 use crate::middleware::{apply_request_headers, apply_response_headers};
+use crate::request_path::{MatchKey, is_unambiguous};
 use crate::{Body, BoxError, full_body};
 use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
@@ -376,14 +377,16 @@ fn parse_upstream_url(upstream: &str, request_uri: &Uri) -> Result<String, Proxy
         return Err(ProxyError::Request("Invalid request target".to_string()));
     }
 
+    if !is_unambiguous(request_path) {
+        return Err(ProxyError::Request("Ambiguous path".to_string()));
+    }
+
     // Combine paths intelligently
     // If upstream ends with specific path (not just /), use that path
     // Otherwise, append the request path
     let base = upstream_path.trim_end_matches('/');
-    let final_path = if request_path
-        .strip_prefix(base)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    {
+    // Compared decoded, since the same path can be spelled in several ways
+    let final_path = if MatchKey::new(base).covers(&MatchKey::new(request_path)) {
         // Upstream has no path, or the request path already includes it
         request_path.to_string()
     } else {

@@ -61,10 +61,10 @@ fn canonical_segment(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Whether some backend would treat part of this segment as `.` or `..`:
-/// after decoding `/` or `\`, or after dropping `;parameters`.
-fn hides_dot_segment(decoded: &[u8]) -> bool {
-    decoded.split(|b| matches!(b, b'/' | b'\\')).any(|part| {
+/// Whether another reader would take part of this segment for `.` or `..`, after splitting
+/// at `separators` or dropping `;parameters`.
+fn hides_dot_segment(decoded: &[u8], separators: &[u8]) -> bool {
+    decoded.split(|b| separators.contains(b)).any(|part| {
         let name = part.split(|b| *b == b';').next().unwrap_or_default();
         matches!(name, b"." | b"..")
     })
@@ -89,7 +89,7 @@ pub fn normalize(path: &str) -> Result<String, InvalidPath> {
             }
             _ => {
                 let decoded = decode(&segment);
-                if decoded.contains(&0) || hides_dot_segment(&decoded) {
+                if decoded.contains(&0) || hides_dot_segment(&decoded, b"/") {
                     return Err(InvalidPath);
                 }
                 out.push(segment);
@@ -100,6 +100,12 @@ pub fn normalize(path: &str) -> Result<String, InvalidPath> {
         out.push(String::new());
     }
     Ok(format!("/{}", out.join("/")))
+}
+
+/// Whether every upstream resolves a normalised path to the same resource. Some treat `\`
+/// as `/`, which can hide a `..` segment. On Unix, a backslash is part of a file name.
+pub fn is_unambiguous(path: &str) -> bool {
+    !path.split('/').any(|s| hides_dot_segment(&decode(s), b"/\\"))
 }
 
 /// Replace the path of `uri` with its normalised form.
@@ -219,8 +225,6 @@ mod tests {
             "/%2e%2e/x",
             "/a/..%2fx",
             "/a%2f..%2fx",
-            "/a/..%5cx",
-            "/a/..\\x",
             "/a/..;/x",
             "/a/..;p=1/x",
             "/a/.;/x",
@@ -228,6 +232,17 @@ mod tests {
             "/..%00/x",
         ] {
             assert_eq!(normalize(input), Err(InvalidPath), "{input}");
+        }
+    }
+
+    #[test]
+    fn backslashes_are_only_ambiguous_for_upstreams() {
+        for path in ["/a/..%5cx", "/a/..\\x", "/a%5c..", "/a%5C.", "/a%5c..;p/x"] {
+            assert!(normalize(path).is_ok(), "{path}");
+            assert!(!is_unambiguous(path), "{path}");
+        }
+        for path in ["/", "/a%5cb", "/a%5c..b", "/a;..", "/..a", "/a%20b/c+d"] {
+            assert!(is_unambiguous(path), "{path}");
         }
     }
 
