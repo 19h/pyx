@@ -237,6 +237,15 @@ impl TlsManager {
         Ok(Arc::new(config))
     }
 
+    /// Build the TLS configuration for HTTP/3
+    pub fn build_server_config_http3(&self) -> anyhow::Result<ServerConfig> {
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(self.resolver.clone());
+        config.alpn_protocols = vec![crate::http3::ALPN_H3.to_vec()];
+        Ok(config)
+    }
+
     /// Record a handshake start
     pub fn record_handshake_start(&self) {
         self.stats.handshakes_started.fetch_add(1, Ordering::Relaxed);

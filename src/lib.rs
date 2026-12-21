@@ -5,6 +5,7 @@
 pub mod acme;
 pub mod config;
 pub mod http3;
+pub mod limits;
 pub mod menu;
 pub mod middleware;
 pub mod pool;
@@ -230,56 +231,36 @@ pub fn run() -> anyhow::Result<()> {
 
     // Run server
     runtime.block_on(async {
+        if resolved.listeners.is_empty() && resolved.tcp_listeners.is_empty() {
+            anyhow::bail!("nothing to do: the configuration has no hosts");
+        }
+
         // Start TCP proxies
-        let mut tcp_handles = Vec::new();
-        for tcp_listener in &resolved.tcp_listeners {
-            match tcp_proxy::TcpProxy::new(tcp_listener) {
-                Ok(tcp_proxy) => {
-                    let handle = tokio::spawn(async move {
-                        if let Err(e) = tcp_proxy.run().await {
-                            error!("TCP proxy failed: {}", e);
-                        }
-                    });
-                    tcp_handles.push(handle);
-                }
-                Err(e) => {
-                    error!(
-                        "Failed to create TCP proxy for {}: {}",
-                        tcp_listener.addr, e
-                    );
-                }
-            }
+        let mut tcp_tasks = tokio::task::JoinSet::new();
+        for config in &resolved.tcp_listeners {
+            let proxy = tcp_proxy::TcpProxy::new(config)
+                .map_err(|e| anyhow::anyhow!("TCP listener {}: {}", config.addr, e))?;
+            let listener = proxy.bind().await?;
+            tcp_tasks.spawn(proxy.serve(listener));
+        }
+        if !tcp_tasks.is_empty() {
+            info!("Started {} TCP proxy listeners", tcp_tasks.len());
         }
 
-        if !resolved.tcp_listeners.is_empty() {
-            info!(
-                "Started {} TCP proxy listeners",
-                resolved.tcp_listeners.len()
-            );
-        }
-
-        // Start HTTP server (only if there are HTTP hosts)
         let resolved_arc = std::sync::Arc::new(resolved);
         let server = server::Server::new((*resolved_arc).clone(), config.clone());
 
         // Start HTTP/3 server if enabled
-        if resolved_arc.http3.enabled {
-            let h3_config = resolved_arc.clone();
-            let h3_router = server.router();
-            let h3_proxy = server.proxy();
-
-            let h3_server =
-                std::sync::Arc::new(http3::Http3Server::new(h3_config, h3_router, h3_proxy));
-
-            tokio::spawn(async move {
-                if let Err(e) = h3_server.run().await {
-                    error!("HTTP/3 server failed: {}", e);
-                }
-            });
-        }
+        std::sync::Arc::new(http3::Http3Server::new(
+            resolved_arc,
+            server.router(),
+            server.proxy(),
+            server.tls_manager(),
+            server.limits(),
+        ))
+        .start()?;
 
         // Handle shutdown signal
-        let _server_clone = server.clone();
         tokio::spawn(async move {
             if let Err(e) = tokio::signal::ctrl_c().await {
                 error!("Failed to listen for ctrl-c: {}", e);
@@ -290,7 +271,12 @@ pub fn run() -> anyhow::Result<()> {
             std::process::exit(0);
         });
 
-        server.run().await
+        // Returns at once if there are only TCP listeners
+        server.run().await?;
+        while let Some(result) = tcp_tasks.join_next().await {
+            result?;
+        }
+        Ok(())
     })?;
 
     Ok(())

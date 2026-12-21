@@ -7,6 +7,7 @@ pub mod static_files;
 
 use crate::acme::AcmeManager;
 use crate::config::{HeaderRules, ResolvedConfig, RouteAction};
+use crate::limits::ConnectionLimits;
 use crate::middleware::{
     apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
     error_response, is_basic_auth_authorized, redirect_response, status_response,
@@ -15,7 +16,7 @@ use crate::proxy::{
     ProxyConfig, ProxyError, ReverseProxy, WebSocketUpgradeResult, bidirectional_copy,
     is_websocket_upgrade,
 };
-use crate::routing::{MatchResult, Router};
+use crate::routing::{MatchResult, Router, split_host};
 use crate::tls::{NegotiatedProtocol, TlsManager};
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode, header};
@@ -24,17 +25,14 @@ use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use lru::LruCache;
 use minify_html::{Cfg, minify};
 use static_files::{StaticFileConfig, serve_static};
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
-use std::num::NonZeroUsize;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, trace, warn};
 
@@ -49,33 +47,8 @@ pub struct ServerStats {
     pub errors: AtomicU64,
 }
 
-/// Per-IP rate limiting state
-struct IpRateLimit {
-    connections: AtomicUsize,
-}
-
-/// Normalize IP address for rate limiting
-/// For IPv6, use /64 prefix to prevent bypass via multiple addresses
-fn normalize_ip_for_rate_limiting(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip, // IPv4 uses full address
-        IpAddr::V6(ipv6) => {
-            // Extract first 64 bits (8 bytes) and zero out the rest
-            let segments = ipv6.segments();
-            let normalized = std::net::Ipv6Addr::new(
-                segments[0],
-                segments[1],
-                segments[2],
-                segments[3],
-                0,
-                0,
-                0,
-                0,
-            );
-            IpAddr::V6(normalized)
-        }
-    }
-}
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type Body = BoxBody<Bytes, BoxError>;
 
 /// Main HTTP server
 pub struct Server {
@@ -87,13 +60,8 @@ pub struct Server {
     acme_manager: Option<Arc<AcmeManager>>,
     stats: Arc<ServerStats>,
     global_headers: HeaderRules,
-    /// Connection limiter for DoS protection
-    connection_semaphore: Arc<Semaphore>,
-    /// Per-IP rate limiting (bounded LRU to prevent memory exhaustion)
-    ip_rate_limits: Arc<parking_lot::Mutex<LruCache<IpAddr, Arc<IpRateLimit>>>>,
-    /// Maximum request body size
-    #[allow(dead_code)]
-    max_body_size: u64,
+    /// Connection limits for DoS protection
+    limits: Arc<ConnectionLimits>,
 }
 
 impl Server {
@@ -113,11 +81,7 @@ impl Server {
         // Merge global headers with security defaults
         let global_headers = default_security_headers().merge_with(&config.global_headers);
 
-        // Connection limit: reduce from 65536 to more reasonable default
-        let max_connections = 10000;
-
         Arc::new(Self {
-            max_body_size: config.limit_request_body,
             config: Arc::new(config),
             raw_config: Arc::new(raw_config),
             router,
@@ -126,11 +90,7 @@ impl Server {
             acme_manager,
             stats: Arc::new(ServerStats::default()),
             global_headers,
-            connection_semaphore: Arc::new(Semaphore::new(max_connections)),
-            // Bounded LRU cache: max 100k IPs to prevent memory exhaustion
-            ip_rate_limits: Arc::new(parking_lot::Mutex::new(LruCache::new(
-                NonZeroUsize::new(100_000).unwrap(),
-            ))),
+            limits: Arc::new(ConnectionLimits::default()),
         })
     }
 
@@ -144,10 +104,46 @@ impl Server {
         Arc::clone(&self.proxy)
     }
 
-    /// Run the server
+    /// Get the certificates (for HTTP/3 server)
+    pub fn tls_manager(&self) -> Arc<TlsManager> {
+        Arc::clone(&self.tls_manager)
+    }
+
+    /// Get the connection limits (for HTTP/3 server)
+    pub fn limits(&self) -> Arc<ConnectionLimits> {
+        Arc::clone(&self.limits)
+    }
+
+    /// Load the certificates of every host with ssl settings
+    fn load_certificates(&self) {
+        for (host_name, host) in &self.raw_config.hosts {
+            let Some(ssl) = host.listen.as_ref().and_then(|l| l.ssl.as_ref()) else {
+                continue;
+            };
+            let (hostname, _) = split_host(host_name);
+            if ssl.letsencrypt.is_on() {
+                debug!("Certificate for {} is managed by Let's Encrypt", hostname);
+            } else if let (Some(cert), Some(key)) = (&ssl.certificate_file, &ssl.key_file) {
+                if let Err(e) = self.tls_manager.load_cert(&hostname, cert, key) {
+                    error!("Failed to load TLS certificate for {}: {}", hostname, e);
+                }
+            }
+        }
+    }
+
+    /// Run the server. Fails if any listener cannot be opened; returns at once if there are none.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         info!("Starting pyx reverse proxy");
 
+        let mut listeners = Vec::new();
+        for config in &self.config.listeners {
+            let listener = TcpListener::bind(config.addr)
+                .await
+                .map_err(|e| anyhow::anyhow!("cannot listen on {}: {}", config.addr, e))?;
+            listeners.push((listener, config));
+        }
+
+        self.load_certificates();
         let mut handles = Vec::new();
 
         if let Some(acme_manager) = &self.acme_manager {
@@ -157,13 +153,13 @@ impl Server {
         // Note: LRU cache automatically evicts old entries, no cleanup task needed
 
         // Start listeners
-        for listener_config in &self.config.listeners {
+        for (listener, listener_config) in listeners {
             let server = Arc::clone(&self);
             let addr = listener_config.addr;
             let tls_config = listener_config.tls_config.clone();
 
             let handle = tokio::spawn(async move {
-                if let Err(e) = server.run_listener(addr, tls_config).await {
+                if let Err(e) = server.run_listener(listener, addr, tls_config).await {
                     error!("Listener {} failed: {}", addr, e);
                 }
             });
@@ -186,10 +182,10 @@ impl Server {
     /// Run a single listener
     async fn run_listener(
         self: Arc<Self>,
+        listener: TcpListener,
         addr: SocketAddr,
         tls_config: Option<Arc<crate::config::TlsListenerConfig>>,
     ) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(addr).await?;
         let tls_label = match tls_config.as_ref() {
             Some(cfg) if cfg.letsencrypt => " (TLS, Let's Encrypt)",
             Some(_) => " (TLS)",
@@ -199,51 +195,6 @@ impl Server {
 
         // Build TLS acceptor if needed
         let tls_acceptor = if tls_config.is_some() {
-            // Load certificates for ALL hostnames that have SSL configured on this listener
-            // This supports multiple certificates on the same port via SNI
-            for (host_name, host_value) in &self.raw_config.hosts {
-                // Check if this host has SSL configuration
-                if let Some(listen_value) = &host_value.listen {
-                    if let Ok(listen_config) =
-                        serde_yaml::from_value::<crate::config::ListenConfig>(listen_value.clone())
-                    {
-                        // Check if this listen config matches our listener's address
-                        if listen_config.socket_addr() == addr {
-                            // This host uses this listener - load its certificate if it has SSL
-                            if let Some(ssl) = &listen_config.ssl {
-                                // Parse hostname from "hostname:port" format
-                                if let Some(colon_pos) = host_name.rfind(':') {
-                                    let hostname = &host_name[..colon_pos];
-                                    if let (Some(cert_file), Some(key_file)) =
-                                        (&ssl.certificate_file, &ssl.key_file)
-                                    {
-                                        if let Err(err) = self
-                                            .tls_manager
-                                            .load_cert(hostname, cert_file, key_file)
-                                        {
-                                            warn!(
-                                                "Failed to load TLS certificate for {}: {}",
-                                                hostname, err
-                                            );
-                                        }
-                                    } else if ssl.letsencrypt.is_on() {
-                                        debug!(
-                                            "TLS certificate for {} will be provided by Let's Encrypt",
-                                            hostname
-                                        );
-                                    } else {
-                                        warn!(
-                                            "TLS certificate paths missing for {}; handshakes for this host will fail",
-                                            hostname
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             // Use HTTP/1-only config if HTTP/2 is disabled
             let server_config = if self.config.http2.enabled {
                 self.tls_manager.build_server_config()?
@@ -264,40 +215,10 @@ impl Server {
                 }
             };
 
-            // Check per-IP rate limit
-            // For IPv6, rate limit by /64 prefix to prevent bypass
-            const MAX_CONNECTIONS_PER_IP: usize = 100;
-            let ip_addr = normalize_ip_for_rate_limiting(peer_addr.ip());
-
-            let ip_limit = {
-                let mut cache = self.ip_rate_limits.lock();
-                cache
-                    .get_or_insert(ip_addr, || {
-                        Arc::new(IpRateLimit {
-                            connections: AtomicUsize::new(0),
-                        })
-                    })
-                    .clone()
-            };
-
-            let ip_conns = ip_limit.connections.fetch_add(1, Ordering::Relaxed);
-            if ip_conns >= MAX_CONNECTIONS_PER_IP {
-                warn!(
-                    "Per-IP connection limit reached for {}, rejecting",
-                    peer_addr
-                );
-                ip_limit.connections.fetch_sub(1, Ordering::Relaxed);
-                drop(stream);
-                continue;
-            }
-
-            // Acquire global connection permit
-            let permit = match self.connection_semaphore.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    warn!("Global connection limit reached, rejecting {}", peer_addr);
-                    ip_limit.connections.fetch_sub(1, Ordering::Relaxed);
-                    drop(stream);
+            let guard = match self.limits.acquire(peer_addr.ip()) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    warn!("Rejecting {}: {}", peer_addr, e);
                     continue;
                 }
             };
@@ -331,8 +252,7 @@ impl Server {
                     .stats
                     .active_connections
                     .fetch_sub(1, Ordering::Relaxed);
-                ip_limit.connections.fetch_sub(1, Ordering::Relaxed);
-                drop(permit);
+                drop(guard);
             });
         }
     }
@@ -542,7 +462,7 @@ impl Server {
         listener: SocketAddr,
         peer_addr: SocketAddr,
         is_tls: bool,
-    ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
+    ) -> Result<Response<Body>, Infallible> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
 
         // SECURITY: everything below must see the same path that is authorised.
@@ -640,7 +560,7 @@ impl Server {
         route: &MatchResult,
         peer_addr: SocketAddr,
         client_scheme: &str,
-    ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, ProxyError> {
+    ) -> Result<Response<Body>, ProxyError> {
         match &route.action {
             RouteAction::Redirect { url, status } => {
                 // Apply header rules to redirect response
@@ -678,30 +598,7 @@ impl Server {
                         let merged_headers = self.global_headers.merge_with(&route.headers);
                         apply_response_headers(&mut response, &merged_headers);
                         apply_expires(&mut response, route.expires);
-                        // Map Box<dyn Error> to hyper::Error
-                        Ok(response.map(|body| {
-                            body.map_err(|e| {
-                                // Log the streaming error
-                                tracing::warn!("Static file streaming error: {}", e);
-                                // Convert Box<dyn Error> to hyper::Error
-                                // We do this by creating a simple wrapper since hyper::Error
-                                // doesn't have public constructors for custom errors
-                                // The stream will just terminate on error which is acceptable behavior
-                                match e.downcast::<std::io::Error>() {
-                                    Ok(io_err) => {
-                                        // For io errors, we can't construct hyper::Error directly
-                                        // So we'll have the stream fail silently by returning
-                                        // a placeholder error. In practice, the connection will close.
-                                        // This is a limitation of hyper's error handling.
-                                        panic!("IO error in stream: {}", io_err)
-                                    }
-                                    Err(other) => {
-                                        panic!("Stream error: {}", other)
-                                    }
-                                }
-                            })
-                            .boxed()
-                        }))
+                        Ok(response)
                     }
                     Err(e) => {
                         let status = e.status_code();
@@ -750,15 +647,20 @@ impl Server {
 
                     return match result {
                         WebSocketUpgradeResult::Upgraded {
+                            headers,
                             upstream: mut upstream_conn,
                         } => {
                             // Build a 101 Switching Protocols response
-                            let response = Response::builder()
-                                .status(StatusCode::SWITCHING_PROTOCOLS)
-                                .header(header::CONNECTION, "Upgrade")
-                                .header(header::UPGRADE, "websocket")
-                                .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
-                                .unwrap();
+                            // with the handshake headers of the upstream
+                            let mut response = Response::new(
+                                Full::new(Bytes::new()).map_err(|e| match e {}).boxed(),
+                            );
+                            *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                            *response.headers_mut() = headers;
+                            response
+                                .headers_mut()
+                                .entry(header::UPGRADE)
+                                .or_insert(HeaderValue::from_static("websocket"));
 
                             debug!(
                                 "WebSocket upgrade to {} successful, starting tunnel",
@@ -837,7 +739,7 @@ impl Server {
                 apply_expires(&mut response, route.expires);
 
                 // Box the body to unify types (streaming, no conversion)
-                Ok(response.map(|body| body.boxed()))
+                Ok(response.map(|body| body.map_err(BoxError::from).boxed()))
             }
         }
     }

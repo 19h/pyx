@@ -692,20 +692,25 @@ impl ReverseProxy {
 
         // Check if upstream accepted the upgrade
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let mut headers = response.headers().clone();
+            remove_hop_headers_for_websocket(&mut headers);
+
             // Get the upgraded connection from hyper
             let upgraded = hyper::upgrade::on(response)
                 .await
                 .map_err(|e| format!("Failed to upgrade connection: {}", e))?;
 
             Ok(WebSocketUpgradeResult::Upgraded {
+                headers,
                 upstream: Box::new(TokioIo::new(upgraded)),
             })
         } else {
             // Upstream rejected the upgrade - return the response
-            let (parts, body) = response.into_parts();
-            let body_bytes = body.collect().await
-                .map_err(|e| format!("Failed to collect response body: {}", e))?
-                .to_bytes();
+            let (mut parts, body) = response.into_parts();
+            remove_hop_headers(&mut parts.headers);
+            let body_bytes = collect_body_incoming(body, self.config.max_body_size)
+                .await
+                .map_err(|e| format!("Failed to collect response body: {}", e))?;
 
             Ok(WebSocketUpgradeResult::Rejected {
                 status: parts.status,
@@ -720,6 +725,8 @@ impl ReverseProxy {
 pub enum WebSocketUpgradeResult {
     /// Upstream accepted the upgrade - contains the upgraded connection
     Upgraded {
+        /// Handshake headers to pass on, such as Sec-WebSocket-Accept
+        headers: HeaderMap,
         upstream: Box<dyn UpgradedConnection>,
     },
     /// Upstream rejected the upgrade - contains the response

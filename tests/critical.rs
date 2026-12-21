@@ -88,7 +88,6 @@ fn banner_server(listener: TcpListener, text: &'static [u8]) {
 }
 
 #[test]
-#[ignore = "C3"]
 fn c3_dns_backend_is_not_replaced_by_localhost() {
     // A name that cannot resolve must never fall back to 127.0.0.1.
     let backend = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -114,7 +113,6 @@ hosts:
 }
 
 #[test]
-#[ignore = "C4"]
 fn c4_boolean_in_ssl_block_does_not_drop_tls() {
     let port = free_port();
     let dir = tempfile::tempdir().unwrap();
@@ -137,7 +135,6 @@ hosts:
 }
 
 #[test]
-#[ignore = "C4"]
 fn c4_invalid_listen_is_a_startup_error() {
     for listen in ["{host: not-an-ip!, port: 18080}", "{host: 127.0.0.1, port: 99999}", "{port: 18081, type: udp}"] {
         let mut pyx = Pyx::spawn(&format!(
@@ -162,7 +159,6 @@ hosts:
 }
 
 #[test]
-#[ignore = "C5"]
 fn c5_websocket_handshake_and_echo() {
     use tokio_tungstenite::tungstenite::{Message, accept, connect};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -185,7 +181,6 @@ fn c5_websocket_handshake_and_echo() {
 }
 
 #[test]
-#[ignore = "C7"]
 fn c7_tcp_only_config_stays_up() {
     let backend = TcpListener::bind("127.0.0.1:0").unwrap();
     let bport = backend.local_addr().unwrap().port();
@@ -200,7 +195,6 @@ fn c7_tcp_only_config_stays_up() {
 }
 
 #[test]
-#[ignore = "C7"]
 fn c7_bind_failure_exits_nonzero() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
@@ -245,7 +239,6 @@ fn h3_body_limit_applies_to_large_uploads() {
 }
 
 #[test]
-#[ignore = "H9"]
 fn h9_one_way_tcp_transfer_outlives_idle_timeout() {
     let backend = TcpListener::bind("127.0.0.1:0").unwrap();
     let bport = backend.local_addr().unwrap().port();

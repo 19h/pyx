@@ -117,7 +117,8 @@ test-log = { version = "0.2", features = ["trace"] }
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Not "abort": a bug in one request must not stop the server
+panic = "unwind"
 strip = true
 
 [profile.bench]

@@ -113,7 +113,7 @@ pub struct MatchResult {
 }
 
 /// Split an optional port off a host name. Names compare in lower case, without a final dot.
-fn split_host(host: &str) -> (String, Option<u16>) {
+pub(crate) fn split_host(host: &str) -> (String, Option<u16>) {
     let (name, port) = match host.rsplit_once(':') {
         // A colon inside brackets belongs to an IPv6 address.
         Some((name, port)) if !port.contains(']') => (name, port.parse().ok()),

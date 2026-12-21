@@ -65,10 +65,13 @@ fn default_backend_weight() -> u32 {
 }
 
 impl BackendConfig {
-    pub fn socket_addr(&self) -> SocketAddr {
-        format!("{}:{}", self.host, self.port)
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], self.port)))
+    /// `host:port`, resolved each time a connection is made
+    pub fn address(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -459,15 +462,33 @@ impl<'de> Deserialize<'de> for OnOff {
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        match s.to_uppercase().as_str() {
-            "ON" | "TRUE" | "YES" | "1" => Ok(OnOff::On),
-            "OFF" | "FALSE" | "NO" | "0" => Ok(OnOff::Off),
-            _ => Err(serde::de::Error::custom(format!(
-                "invalid on/off value: {}",
-                s
-            ))),
+        struct OnOffVisitor;
+
+        impl serde::de::Visitor<'_> for OnOffVisitor {
+            type Value = OnOff;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ON or OFF")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<OnOff, E> {
+                Ok(if value { OnOff::On } else { OnOff::Off })
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<OnOff, E> {
+                self.visit_str(&value.to_string())
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<OnOff, E> {
+                match value.to_uppercase().as_str() {
+                    "ON" | "TRUE" | "YES" | "1" => Ok(OnOff::On),
+                    "OFF" | "FALSE" | "NO" | "0" => Ok(OnOff::Off),
+                    _ => Err(E::custom(format!("invalid on/off value: {}", value))),
+                }
+            }
         }
+
+        deserializer.deserialize_any(OnOffVisitor)
     }
 }
 
@@ -606,10 +627,15 @@ fn default_host() -> String {
 }
 
 impl ListenConfig {
-    pub fn socket_addr(&self) -> SocketAddr {
-        format!("{}:{}", self.host, self.port)
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], self.port)))
+    pub fn socket_addr(&self) -> anyhow::Result<SocketAddr> {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        let ip = match host {
+            "localhost" => std::net::Ipv4Addr::LOCALHOST.into(),
+            _ => host.parse::<std::net::IpAddr>().map_err(|_| {
+                anyhow::anyhow!("listen host {:?} is not an IP address", self.host)
+            })?,
+        };
+        Ok(SocketAddr::new(ip, self.port))
     }
 }
 
@@ -662,7 +688,7 @@ fn default_cipher_preference() -> String {
 pub struct HostConfig {
     /// Listen configuration (can be a reference via YAML anchor)
     #[serde(default)]
-    pub listen: Option<serde_yaml::Value>,
+    pub listen: Option<ListenConfig>,
 
     /// Path configurations (for HTTP mode)
     #[serde(default)]
@@ -874,7 +900,8 @@ pub struct ResolvedTcpTlsConfig {
 /// Resolved backend configuration
 #[derive(Debug, Clone)]
 pub struct ResolvedBackend {
-    pub addr: SocketAddr,
+    /// `host:port`; the host may be a DNS name
+    pub addr: String,
     pub weight: u32,
 }
 
@@ -1089,19 +1116,41 @@ fn parse_expires(value: &Option<String>) -> Option<Option<u64>> {
         _ => return None,
     };
 
-    Some(Some(amount * multiplier))
+    Some(Some(amount.saturating_mul(multiplier)))
 }
 
 impl Config {
     /// Load configuration from a file
     pub fn load<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let config: Config = serde_yaml::from_str(&content)?;
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {}", path.display(), e))?;
+        let config: Config = serde_yaml::from_str(&content)
+            .map_err(|e| anyhow::anyhow!("invalid configuration in {}: {}", path.display(), e))?;
         Ok(config)
+    }
+
+    /// Reject values that the protocol libraries would panic on
+    fn check_limits(&self) -> anyhow::Result<()> {
+        const MAX_WINDOW: u32 = (1 << 31) - 1;
+        if !(16_384..=16_777_215).contains(&self.http2_max_frame_size) {
+            anyhow::bail!("http2-max-frame-size must be between 16384 and 16777215");
+        }
+        if self.http2_initial_stream_window > MAX_WINDOW
+            || self.http2_initial_connection_window > MAX_WINDOW
+        {
+            anyhow::bail!("http2 initial windows must not exceed {}", MAX_WINDOW);
+        }
+        if self.http2_idle_timeout == 0 {
+            anyhow::bail!("http2-idle-timeout must be at least 1");
+        }
+        Ok(())
     }
 
     /// Resolve configuration into runtime format
     pub fn resolve(&self) -> anyhow::Result<ResolvedConfig> {
+        self.check_limits()?;
+
         let global_headers = HeaderRules::from_config(
             &self.header_set,
             &self.header_setifempty,
@@ -1118,7 +1167,6 @@ impl Config {
         let mut hosts = HashMap::new();
         let mut listeners = Vec::new();
         let mut tcp_listeners = Vec::new();
-        let mut seen_addrs = std::collections::HashSet::new();
         let mut seen_tcp_addrs = std::collections::HashSet::new();
         let mut sni_fallback = false; // Default to secure mode
 
@@ -1129,94 +1177,47 @@ impl Config {
             let mut listen = None;
 
             // Resolve listen config
-            if let Some(listen_value) = &host_config.listen {
-                if let Ok(listen_config) =
-                    serde_yaml::from_value::<ListenConfig>(listen_value.clone())
+            if let Some(listen_config) = &host_config.listen {
+                let addr = listen_config
+                    .socket_addr()
+                    .map_err(|e| anyhow::anyhow!("{host_name}: {e}"))?;
+
+                // Handle TCP listeners separately
+                if listen_config.listener_type == ListenerType::Tcp {
+                    if host_config.backends.is_empty() {
+                        anyhow::bail!("{host_name}: TCP listener has no backends");
+                    }
+                    if !seen_tcp_addrs.insert(addr) {
+                        anyhow::bail!("{host_name}: {addr} is already used by another TCP listener");
+                    }
+                    tcp_listeners.push(
+                        resolve_tcp_listener(addr, host_config)
+                            .map_err(|e| anyhow::anyhow!("{host_name}: {e}"))?,
+                    );
+                    continue; // Skip HTTP host processing for TCP listeners
+                }
+
+                // Handle HTTP listeners. Hosts can share an address, so each one is checked.
+                listen = Some(addr);
+                let tls_config = match &listen_config.ssl {
+                    Some(ssl) => {
+                        sni_fallback |= ssl.sni_fallback.is_on();
+                        Some(Arc::new(self.resolve_tls(host_name, ssl)?))
+                    }
+                    None => None,
+                };
+                match listeners
+                    .iter()
+                    .find(|l: &&ResolvedListener| l.addr == addr)
                 {
-                    let addr = listen_config.socket_addr();
-
-                    // Handle TCP listeners separately
-                    if listen_config.listener_type == ListenerType::Tcp {
-                        if !seen_tcp_addrs.contains(&addr) && !host_config.backends.is_empty() {
-                            seen_tcp_addrs.insert(addr);
-
-                            let backends: Vec<ResolvedBackend> = host_config
-                                .backends
-                                .iter()
-                                .map(|b| ResolvedBackend {
-                                    addr: b.socket_addr(),
-                                    weight: b.weight,
-                                })
-                                .collect();
-
-                            let health = host_config
-                                .health
-                                .as_ref()
-                                .map(ResolvedHealthConfig::from)
-                                .unwrap_or_default();
-
-                            let tls =
-                                host_config
-                                    .tls
-                                    .as_ref()
-                                    .map(|tls_cfg| ResolvedTcpTlsConfig {
-                                        cert_path: tls_cfg.certificate_file.clone(),
-                                        key_path: tls_cfg.key_file.clone(),
-                                        transparent_upgrade: tls_cfg.transparent_upgrade.is_on(),
-                                        handshake_timeout: Duration::from_millis(
-                                            tls_cfg.handshake_timeout,
-                                        ),
-                                    });
-
-                            tcp_listeners.push(ResolvedTcpListener {
-                                addr,
-                                backends,
-                                health,
-                                tls,
-                            });
-                        }
-                        continue; // Skip HTTP host processing for TCP listeners
+                    Some(existing) if existing.tls_config.is_some() != tls_config.is_some() => {
+                        anyhow::bail!(
+                            "{host_name}: {addr} is used both with and without ssl; \
+                             every host on an address must agree"
+                        );
                     }
-
-                    // Handle HTTP listeners
-                    listen = Some(addr);
-                    if !seen_addrs.contains(&addr) {
-                        seen_addrs.insert(addr);
-                        let tls_config = if let Some(ssl) = &listen_config.ssl {
-                            if ssl.letsencrypt.is_on() && !self.letsencrypt.enabled.is_on() {
-                                anyhow::bail!(
-                                    "TLS listener for {} has ssl.letsencrypt ON but global letsencrypt.enabled is not ON",
-                                    host_name
-                                );
-                            }
-
-                            if !ssl.letsencrypt.is_on()
-                                && (ssl.certificate_file.is_none() || ssl.key_file.is_none())
-                            {
-                                anyhow::bail!(
-                                    "TLS listener for {} requires certificate-file and key-file unless ssl.letsencrypt is ON",
-                                    host_name
-                                );
-                            }
-
-                            // Note: We currently ignore minimum_version as TlsManager uses a shared resolver
-                            // Implementing per-listener TLS versions would require significant architectural changes
-                            let _ = parse_tls_version(&ssl.minimum_version);
-
-                            // Capture SNI fallback setting - enable if ANY SSL config enables it
-                            // This is global across all TLS listeners
-                            sni_fallback = sni_fallback || ssl.sni_fallback.is_on();
-
-                            Some(Arc::new(TlsListenerConfig {
-                                cert_path: ssl.certificate_file.clone(),
-                                key_path: ssl.key_file.clone(),
-                                letsencrypt: ssl.letsencrypt.is_on(),
-                            }))
-                        } else {
-                            None
-                        };
-                        listeners.push(ResolvedListener { addr, tls_config });
-                    }
+                    Some(_) => {}
+                    None => listeners.push(ResolvedListener { addr, tls_config }),
                 }
             }
 
@@ -1243,6 +1244,15 @@ impl Config {
             paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
             for (path, path_config) in paths {
+                let context = format!("{host_name}{path}");
+                let has_dots = path.split('/').any(|s| matches!(s, "." | ".."));
+                if has_dots || crate::request_path::normalize(path).is_err() {
+                    anyhow::bail!("{context}: path must start with / and have no . or .. segments");
+                }
+                let expires = parse_expires(&path_config.expires);
+                if path_config.expires.is_some() && expires.is_none() {
+                    anyhow::bail!("{context}: invalid expires {:?}", path_config.expires);
+                }
                 let action = if let Some(redirect) = &path_config.redirect {
                     RouteAction::Redirect {
                         url: redirect.clone(),
@@ -1261,6 +1271,7 @@ impl Config {
                         dirlisting: path_config.file_dirlisting.is_on(),
                     }
                 } else if let Some(upstream) = &path_config.proxy_reverse_url {
+                    check_upstream(upstream).map_err(|e| anyhow::anyhow!("{context}: {e}"))?;
                     let preserve_host = path_config
                         .proxy_preserve_host
                         .map(|v| v.is_on())
@@ -1306,7 +1317,7 @@ impl Config {
                     headers: path_headers,
                     proxy_headers,
                     auth: route_basic_auth,
-                    expires: parse_expires(&path_config.expires),
+                    expires,
                     minify: path_config.minify.clone().or_else(|| self.minify.clone()),
                 });
             }
@@ -1320,6 +1331,10 @@ impl Config {
             hosts.insert(host_name.clone(), resolved_host);
         }
 
+        if let Some(both) = listeners.iter().find(|l| seen_tcp_addrs.contains(&l.addr)) {
+            anyhow::bail!("{} is used by both an HTTP and a TCP listener", both.addr);
+        }
+
         // Ensure we have at least the default HTTP listener if no listeners defined
         // (but only if there are HTTP hosts or no TCP listeners)
         if listeners.is_empty() && !hosts.is_empty() {
@@ -1330,7 +1345,10 @@ impl Config {
         }
 
         Ok(ResolvedConfig {
-            num_threads: self.num_threads,
+            num_threads: match self.num_threads {
+                0 => default_num_threads(),
+                n => n,
+            },
             pid_file: self.pid_file.clone(),
             limit_request_body: self.limit_request_body,
             proxy_timeout_io: Duration::from_millis(self.proxy_timeout_io),
@@ -1356,6 +1374,90 @@ impl Config {
             sni_fallback,
         })
     }
+
+    fn resolve_tls(&self, host_name: &str, ssl: &SslConfig) -> anyhow::Result<TlsListenerConfig> {
+        let letsencrypt = ssl.letsencrypt.is_on();
+        if letsencrypt && !self.letsencrypt.enabled.is_on() {
+            anyhow::bail!(
+                "TLS listener for {} has ssl.letsencrypt ON but global letsencrypt.enabled is not ON",
+                host_name
+            );
+        }
+        if !letsencrypt && (ssl.certificate_file.is_none() || ssl.key_file.is_none()) {
+            anyhow::bail!(
+                "TLS listener for {} requires certificate-file and key-file unless ssl.letsencrypt is ON",
+                host_name
+            );
+        }
+
+        // Note: We currently ignore minimum_version as TlsManager uses a shared resolver
+        // Implementing per-listener TLS versions would require significant architectural changes
+        let _ = parse_tls_version(&ssl.minimum_version);
+
+        Ok(TlsListenerConfig {
+            cert_path: ssl.certificate_file.clone(),
+            key_path: ssl.key_file.clone(),
+            letsencrypt,
+        })
+    }
+}
+
+fn resolve_tcp_listener(
+    addr: SocketAddr,
+    host: &HostConfig,
+) -> anyhow::Result<ResolvedTcpListener> {
+    for backend in &host.backends {
+        let name = backend.host.trim();
+        if name.is_empty() || name.contains(['/', ' ']) || backend.port == 0 {
+            anyhow::bail!("invalid backend {:?} port {}", backend.host, backend.port);
+        }
+    }
+    let total: u64 = host.backends.iter().map(|b| u64::from(b.weight)).sum();
+    // Leaves room for the boost given to fast backends
+    if total > u64::from(u32::MAX / 2) {
+        anyhow::bail!("backend weights add up to more than {}", u32::MAX / 2);
+    }
+
+    let health = host
+        .health
+        .as_ref()
+        .map(ResolvedHealthConfig::from)
+        .unwrap_or_default();
+    if health.interval.is_zero() {
+        anyhow::bail!("health interval must be at least 1");
+    }
+
+    Ok(ResolvedTcpListener {
+        addr,
+        backends: host
+            .backends
+            .iter()
+            .map(|b| ResolvedBackend {
+                addr: b.address(),
+                weight: b.weight,
+            })
+            .collect(),
+        health,
+        tls: host.tls.as_ref().map(|tls| ResolvedTcpTlsConfig {
+            cert_path: tls.certificate_file.clone(),
+            key_path: tls.key_file.clone(),
+            transparent_upgrade: tls.transparent_upgrade.is_on(),
+            handshake_timeout: Duration::from_millis(tls.handshake_timeout),
+        }),
+    })
+}
+
+fn check_upstream(upstream: &str) -> anyhow::Result<()> {
+    let uri: http::Uri = upstream
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid upstream {upstream:?}: {e}"))?;
+    if !matches!(uri.scheme_str(), None | Some("http") | Some("https")) {
+        anyhow::bail!("invalid upstream {upstream:?}: only http and https are supported");
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        anyhow::bail!("invalid upstream {upstream:?}: no host");
+    }
+    Ok(())
 }
 
 fn parse_host_port(s: &str) -> anyhow::Result<(String, u16)> {
@@ -1764,7 +1866,7 @@ mod tests {
             listener_type: ListenerType::Http,
             ssl: None,
         };
-        let addr = config.socket_addr();
+        let addr = config.socket_addr().unwrap();
         assert_eq!(addr.to_string(), "127.0.0.1:8080");
     }
 
@@ -1776,7 +1878,7 @@ mod tests {
             listener_type: ListenerType::Http,
             ssl: None,
         };
-        let addr = config.socket_addr();
+        let addr = config.socket_addr().unwrap();
         assert_eq!(addr.to_string(), "0.0.0.0:443");
     }
 
@@ -2647,8 +2749,7 @@ host: 192.168.1.100
 port: 3306
 "#;
         let backend: BackendConfig = serde_yaml::from_str(yaml).unwrap();
-        let addr = backend.socket_addr();
-        assert_eq!(addr.to_string(), "192.168.1.100:3306");
+        assert_eq!(backend.address(), "192.168.1.100:3306");
     }
 
     #[test]
@@ -2819,7 +2920,7 @@ hosts:
     }
 
     #[test]
-    fn test_tcp_config_no_backends_ignored() {
+    fn test_tcp_config_no_backends_is_an_error() {
         let yaml = r#"
 hosts:
   "127.0.0.1:4480":
@@ -2830,10 +2931,8 @@ hosts:
     backends: []
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
-        let resolved = config.resolve().unwrap();
-
-        // TCP listener without backends should be ignored
-        assert!(resolved.tcp_listeners.is_empty());
+        let error = config.resolve().unwrap_err().to_string();
+        assert!(error.contains("no backends"), "{error}");
     }
 
     // =====================================================================

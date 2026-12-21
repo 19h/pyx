@@ -3,31 +3,33 @@
 //! This module provides HTTP/3 support via QUIC transport, enabling
 //! low-latency connections with built-in multiplexing and encryption.
 
-use crate::config::{HeaderRules, Http3Config, ResolvedConfig, RouteAction, TlsListenerConfig};
+use crate::config::{HeaderRules, Http3Config, ResolvedConfig, RouteAction};
+use crate::limits::ConnectionLimits;
 use crate::middleware::{
     apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
     is_basic_auth_authorized, redirect_response, status_response,
 };
-use crate::proxy::ReverseProxy;
+use crate::proxy::{ProxyError, ReverseProxy};
 use crate::routing::{MatchResult, Router};
 use crate::server::static_files::{StaticFileConfig, serve_static_h3};
+use crate::tls::TlsManager;
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 use h3::server::RequestStream;
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use quinn::crypto::rustls::QuicServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::fs::File;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 /// ALPN protocol identifier for HTTP/3
 pub const ALPN_H3: &[u8] = b"h3";
+
+/// Longest time a request may take, as for HTTP/1 and 2
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// HTTP/3 server statistics
 #[derive(Default)]
@@ -51,162 +53,104 @@ pub struct Http3Server {
     config: Arc<ResolvedConfig>,
     router: Arc<Router>,
     proxy: Arc<ReverseProxy>,
+    tls_manager: Arc<TlsManager>,
+    limits: Arc<ConnectionLimits>,
     stats: Arc<Http3Stats>,
     h3_config: Http3Config,
 }
 
 impl Http3Server {
     /// Create a new HTTP/3 server
-    pub fn new(config: Arc<ResolvedConfig>, router: Arc<Router>, proxy: Arc<ReverseProxy>) -> Self {
+    ///
+    /// Certificates and connection limits are shared with the HTTP/1 and 2 server.
+    pub fn new(
+        config: Arc<ResolvedConfig>,
+        router: Arc<Router>,
+        proxy: Arc<ReverseProxy>,
+        tls_manager: Arc<TlsManager>,
+        limits: Arc<ConnectionLimits>,
+    ) -> Self {
         let h3_config = config.http3.clone();
         Self {
             config,
             router,
             proxy,
+            tls_manager,
+            limits,
             stats: Arc::new(Http3Stats::default()),
             h3_config,
         }
     }
 
-    /// Run HTTP/3 listeners for all TLS-enabled listeners
-    pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+    /// Open HTTP/3 listeners for all TLS-enabled listeners (same ports as HTTPS) and serve
+    /// them in the background. Fails if any of them cannot be opened.
+    pub fn start(self: Arc<Self>) -> anyhow::Result<()> {
         if !self.h3_config.enabled {
             debug!("HTTP/3 is disabled, not starting QUIC listeners");
             return Ok(());
         }
 
-        let mut handles = Vec::new();
-
-        // Start HTTP/3 on all TLS-enabled listeners (same ports as HTTPS)
+        let mut endpoints = Vec::new();
         for listener in &self.config.listeners {
-            if let Some(tls_config) = &listener.tls_config {
-                let server = Arc::clone(&self);
-                let addr = listener.addr;
-                let tls_cfg = Arc::clone(tls_config);
-
-                let handle = tokio::spawn(async move {
-                    if let Err(e) = server.run_quic_listener(addr, tls_cfg).await {
-                        error!("HTTP/3 listener {} failed: {}", addr, e);
-                    }
-                });
-
-                handles.push(handle);
+            if listener.tls_config.is_some() {
+                let endpoint =
+                    quinn::Endpoint::server(self.build_quic_server_config()?, listener.addr)
+                        .map_err(|e| {
+                            anyhow::anyhow!("cannot listen on {} (UDP): {}", listener.addr, e)
+                        })?;
+                info!("HTTP/3 listening on {} (UDP)", listener.addr);
+                endpoints.push((listener.addr, endpoint));
             }
         }
-
-        if handles.is_empty() {
+        if endpoints.is_empty() {
             info!("No TLS listeners configured, HTTP/3 not available");
-            return Ok(());
         }
 
-        info!("Started {} HTTP/3 listeners", handles.len());
-
-        // Wait for all listeners
-        for handle in handles {
-            let _ = handle.await;
+        for (addr, endpoint) in endpoints {
+            tokio::spawn(Arc::clone(&self).serve(addr, endpoint));
         }
-
         Ok(())
     }
 
-    /// Run a single QUIC/HTTP3 listener
-    async fn run_quic_listener(
-        self: Arc<Self>,
-        addr: SocketAddr,
-        tls_config: Arc<TlsListenerConfig>,
-    ) -> anyhow::Result<()> {
-        // Load TLS configuration
-        let server_config = self.build_quic_server_config(&tls_config)?;
-
-        // Create QUIC endpoint
-        let endpoint = quinn::Endpoint::server(server_config, addr)?;
-        info!("HTTP/3 listening on {} (UDP)", addr);
-
-        // Accept connections
+    /// Accept connections on a QUIC endpoint
+    async fn serve(self: Arc<Self>, addr: SocketAddr, endpoint: quinn::Endpoint) {
         while let Some(incoming) = endpoint.accept().await {
-            self.stats
-                .handshakes_started
-                .fetch_add(1, Ordering::Relaxed);
-
+            let peer_addr = incoming.remote_address();
+            let guard = match self.limits.acquire(peer_addr.ip()) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    warn!("Rejecting {} (UDP): {}", peer_addr, e);
+                    incoming.refuse();
+                    continue;
+                }
+            };
             let server = Arc::clone(&self);
+            server.stats.handshakes_started.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
+                let _guard = guard;
+                let stats = &server.stats;
                 match incoming.await {
                     Ok(connection) => {
-                        server
-                            .stats
-                            .handshakes_completed
-                            .fetch_add(1, Ordering::Relaxed);
-                        server
-                            .stats
-                            .active_connections
-                            .fetch_add(1, Ordering::Relaxed);
-
-                        let peer_addr = connection.remote_address();
+                        stats.handshakes_completed.fetch_add(1, Ordering::Relaxed);
+                        stats.active_connections.fetch_add(1, Ordering::Relaxed);
                         if let Err(e) = server.handle_connection(connection, addr, peer_addr).await {
                             trace!("HTTP/3 connection error: {}", e);
-                            server.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
-
-                        server
-                            .stats
-                            .active_connections
-                            .fetch_sub(1, Ordering::Relaxed);
+                        stats.active_connections.fetch_sub(1, Ordering::Relaxed);
                     }
                     Err(e) => {
-                        server
-                            .stats
-                            .handshakes_failed
-                            .fetch_add(1, Ordering::Relaxed);
+                        stats.handshakes_failed.fetch_add(1, Ordering::Relaxed);
                         debug!("QUIC handshake failed: {}", e);
                     }
                 }
             });
         }
-
-        Ok(())
     }
 
     /// Build QUIC server configuration
-    fn build_quic_server_config(
-        &self,
-        tls_config: &TlsListenerConfig,
-    ) -> anyhow::Result<quinn::ServerConfig> {
-        // Load certificates
-        let cert_path = tls_config
-            .cert_path
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("HTTP/3 requires a certificate file at startup"))?;
-        let key_path = tls_config
-            .key_path
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("HTTP/3 requires a key file at startup"))?;
-
-        let cert_file = File::open(cert_path)
-            .map_err(|e| anyhow::anyhow!("Failed to open cert file {:?}: {}", cert_path, e))?;
-        let mut cert_reader = BufReader::new(cert_file);
-
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .filter_map(|r| r.ok())
-            .collect();
-
-        if certs.is_empty() {
-            anyhow::bail!("No certificates found in {:?}", cert_path);
-        }
-
-        // Load private key
-        let key_file = File::open(key_path)
-            .map_err(|e| anyhow::anyhow!("Failed to open key file {:?}: {}", key_path, e))?;
-        let mut key_reader = BufReader::new(key_file);
-
-        let key = load_private_key(&mut key_reader)?;
-
-        // Build rustls config
-        let mut server_crypto = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
-
-        // Set ALPN for HTTP/3
-        server_crypto.alpn_protocols = vec![ALPN_H3.to_vec()];
+    fn build_quic_server_config(&self) -> anyhow::Result<quinn::ServerConfig> {
+        let server_crypto = self.tls_manager.build_server_config_http3()?;
 
         // Convert to QUIC config
         let quic_server_config = QuicServerConfig::try_from(server_crypto)
@@ -268,11 +212,16 @@ impl Http3Server {
                     tokio::spawn(async move {
                         match resolver.resolve_request().await {
                             Ok((request, stream)) => {
-                                if let Err(e) = handle_request(
-                                    request, stream, listener, peer_addr, router, proxy, config,
+                                let handled = tokio::time::timeout(
+                                    REQUEST_TIMEOUT,
+                                    handle_request(
+                                        request, stream, listener, peer_addr, router, proxy,
+                                        config,
+                                    ),
                                 )
                                 .await
-                                {
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("request timeout")));
+                                if let Err(e) = handled {
                                     debug!("HTTP/3 request error: {}", e);
                                     stats.errors.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -385,7 +334,10 @@ where
     }
 
     // Read request body from stream (needed for proxy)
-    let request_body = read_request_body(&mut stream).await.unwrap_or_default();
+    let limit = config.limit_request_body;
+    let Some(request_body) = read_request_body(&mut stream, limit).await? else {
+        return send_error(stream, StatusCode::PAYLOAD_TOO_LARGE).await;
+    };
 
     // Execute the action
     let response =
@@ -393,16 +345,11 @@ where
             Ok(r) => r,
             Err(e) => {
                 warn!("HTTP/3 request error: {}", e);
-                let response = Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .body(())
-                    .unwrap();
-                stream.send_response(response).await?;
-                stream
-                    .send_data(Bytes::from(format!("Proxy error: {}", e)))
-                    .await?;
-                stream.finish().await?;
-                return Ok(());
+                // Details stay in the log; they can name internal hosts.
+                let status = e
+                    .downcast_ref::<ProxyError>()
+                    .map_or(StatusCode::BAD_GATEWAY, ProxyError::status_code);
+                return send_error(stream, status).await;
             }
         };
 
@@ -420,24 +367,35 @@ where
     Ok(())
 }
 
-/// Read the request body from an HTTP/3 stream
-async fn read_request_body<S>(stream: &mut RequestStream<S, Bytes>) -> anyhow::Result<Bytes>
+async fn send_error<S>(mut stream: RequestStream<S, Bytes>, status: StatusCode) -> anyhow::Result<()>
 where
-    S: h3::quic::BidiStream<Bytes> + Send,
+    S: h3::quic::BidiStream<Bytes>,
 {
-    use bytes::BytesMut;
+    let mut response = Response::new(());
+    *response.status_mut() = status;
+    stream.send_response(response).await?;
+    let text = status.canonical_reason().unwrap_or("Error");
+    stream.send_data(Bytes::from_static(text.as_bytes())).await?;
+    stream.finish().await?;
+    Ok(())
+}
 
-    let mut body = BytesMut::new();
-    const MAX_BODY_SIZE: usize = 10 * 1024 * 1024; // 10MB limit
-
+/// Read the request body from an HTTP/3 stream. Returns None if it exceeds `limit`.
+async fn read_request_body<S>(
+    stream: &mut RequestStream<S, Bytes>,
+    limit: u64,
+) -> anyhow::Result<Option<Bytes>>
+where
+    S: h3::quic::BidiStream<Bytes>,
+{
+    let mut body = bytes::BytesMut::new();
     while let Some(data) = stream.recv_data().await? {
-        if body.len() + data.remaining() > MAX_BODY_SIZE {
-            anyhow::bail!("Request body too large");
+        if (body.len() + data.remaining()) as u64 > limit {
+            return Ok(None);
         }
-        body.extend_from_slice(data.chunk());
+        body.put(data);
     }
-
-    Ok(body.freeze())
+    Ok(Some(body.freeze()))
 }
 
 /// Execute a route action
@@ -510,8 +468,6 @@ async fn execute_action(
             upstream,
             preserve_host,
         } => {
-            // Merge proxy headers
-            let merged_proxy_headers = global_headers.merge_with(&route.headers);
             let response_headers = HeaderRules::default();
 
             // Forward the request to the upstream
@@ -524,7 +480,7 @@ async fn execute_action(
                     request_body,
                     upstream,
                     *preserve_host,
-                    &merged_proxy_headers,
+                    &route.proxy_headers,
                     &response_headers,
                     Some(peer_addr.ip()),
                     "https",
@@ -545,27 +501,6 @@ async fn execute_action(
             Ok(Response::from_parts(modified_parts, body))
         }
     }
-}
-
-/// Load a private key from a PEM file
-fn load_private_key<R: std::io::BufRead>(reader: &mut R) -> anyhow::Result<PrivateKeyDer<'static>> {
-    loop {
-        match rustls_pemfile::read_one(reader)? {
-            Some(rustls_pemfile::Item::Pkcs1Key(key)) => {
-                return Ok(PrivateKeyDer::Pkcs1(key));
-            }
-            Some(rustls_pemfile::Item::Pkcs8Key(key)) => {
-                return Ok(PrivateKeyDer::Pkcs8(key));
-            }
-            Some(rustls_pemfile::Item::Sec1Key(key)) => {
-                return Ok(PrivateKeyDer::Sec1(key));
-            }
-            None => break,
-            _ => continue,
-        }
-    }
-
-    anyhow::bail!("No private key found")
 }
 
 #[cfg(test)]
@@ -719,47 +654,6 @@ mod tests {
     }
 
     // =========================================================================
-    // load_private_key tests
-    // =========================================================================
-
-    #[test]
-    fn test_load_private_key_empty_reader() {
-        let mut reader = std::io::Cursor::new(Vec::<u8>::new());
-        let result = load_private_key(&mut reader);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("No private key found")
-        );
-    }
-
-    #[test]
-    fn test_load_private_key_invalid_pem() {
-        let invalid_pem = b"not a valid pem file";
-        let mut reader = std::io::Cursor::new(invalid_pem.as_slice());
-        let result = load_private_key(&mut reader);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_load_private_key_certificate_only() {
-        // A PEM file with only a certificate, no private key
-        let cert_pem = r#"-----BEGIN CERTIFICATE-----
-MIIBkjCB/AIJAKHBfpEgcMFvMA0GCSqGSIb3DQEBCwUAMBExDzANBgNVBAMMBnVu
-dXNlZDAeFw0yMDAxMDEwMDAwMDBaFw0zMDAxMDEwMDAwMDBaMBExDzANBgNVBAMM
-BnVudXNlZDBcMA0GCSqGSIb3DQEBAQUAA0sAMEgCQQC6mCz0rj2/P6rLkhT7RBHN
-gXE6kW6VVl5Y0J/GkEHqJA8RWEA8jPx7w7tOQ8cPj+3oKx8I+qVhKqIbEf1Gi/LN
-AgMBAAEwDQYJKoZIhvcNAQELBQADQQBU9VLRvlVux3r2wPhi/HEvOIB9FQg4NDNF
-cjSBFnGNTJhEj8LnALVkOW7VG8cWB0fZ/M7X9qvB3R0u9RvOYl5E
------END CERTIFICATE-----"#;
-        let mut reader = std::io::Cursor::new(cert_pem.as_bytes());
-        let result = load_private_key(&mut reader);
-        assert!(result.is_err());
-    }
-
-    // =========================================================================
     // Http3Server creation tests
     // =========================================================================
 
@@ -791,7 +685,13 @@ cjSBFnGNTJhEj8LnALVkOW7VG8cWB0fZ/M7X9qvB3R0u9RvOYl5E
         let router = Arc::new(Router::new(&config.hosts));
         let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
 
-        let server = Http3Server::new(Arc::clone(&config), router, proxy);
+        let server = Http3Server::new(
+            Arc::clone(&config),
+            router,
+            proxy,
+            Arc::new(TlsManager::new()),
+            Arc::default(),
+        );
 
         assert!(server.h3_config.enabled);
         assert_eq!(server.h3_config.max_concurrent_streams, 256);
@@ -805,7 +705,13 @@ cjSBFnGNTJhEj8LnALVkOW7VG8cWB0fZ/M7X9qvB3R0u9RvOYl5E
         let router = Arc::new(Router::new(&config.hosts));
         let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
 
-        let server = Http3Server::new(Arc::clone(&config), router, proxy);
+        let server = Http3Server::new(
+            Arc::clone(&config),
+            router,
+            proxy,
+            Arc::new(TlsManager::new()),
+            Arc::default(),
+        );
 
         assert!(!server.h3_config.enabled);
     }

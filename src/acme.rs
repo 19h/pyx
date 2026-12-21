@@ -1,6 +1,7 @@
 //! Automatic certificate provisioning via ACME HTTP-01 challenges.
 
-use crate::config::{Config, LetsEncryptConfig, ListenConfig, OnOff};
+use crate::config::{Config, LetsEncryptConfig, OnOff};
+use crate::routing::split_host;
 use crate::tls::TlsManager;
 use dashmap::DashMap;
 use instant_acme::{
@@ -41,25 +42,14 @@ impl AcmeManager {
 
         let mut domains = Vec::new();
         for (host_name, host_config) in &config.hosts {
-            let Some(listen_value) = &host_config.listen else {
-                continue;
-            };
-            let Ok(listen_config) = serde_yaml::from_value::<ListenConfig>(listen_value.clone())
-            else {
-                continue;
-            };
-            let Some(ssl) = listen_config.ssl else {
+            let Some(ssl) = host_config.listen.as_ref().and_then(|l| l.ssl.clone()) else {
                 continue;
             };
             if !ssl.letsencrypt.is_on() {
                 continue;
             }
 
-            let hostname = host_name
-                .rsplit_once(':')
-                .map(|(host, _)| host)
-                .unwrap_or(host_name)
-                .to_ascii_lowercase();
+            let (hostname, _) = split_host(host_name);
             let domain_dir = config
                 .letsencrypt
                 .cache_dir

@@ -131,6 +131,8 @@ impl Drop for Pyx {
             eprintln!("--- pyx log ---\n{}", self.logs());
         } else if let (Some(status), false) = (died, self.expect_exit) {
             panic!("pyx died during the test: {status}\n{}", self.logs());
+        } else if self.logs().contains("panicked at") {
+            panic!("pyx panicked during the test\n{}", self.logs());
         }
     }
 }

@@ -570,8 +570,7 @@ impl MenuApp {
                 if host_cfg
                     .listen
                     .as_ref()
-                    .and_then(|value| serde_yaml::from_value::<ListenConfig>(value.clone()).ok())
-                    .and_then(|listen| listen.ssl)
+                    .and_then(|listen| listen.ssl.as_ref())
                     .is_some()
                 {
                     let mut listen = host_listen(host_cfg);
@@ -2526,7 +2525,7 @@ fn ensure_path<'a>(host: &'a mut HostConfig, path: &str) -> &'a mut PathConfig {
 
 fn default_host() -> HostConfig {
     HostConfig {
-        listen: Some(serde_yaml::to_value(default_listen()).expect("default listen serializes")),
+        listen: Some(default_listen()),
         paths: IndexMap::new(),
         backends: Vec::new(),
         health: None,
@@ -2579,14 +2578,11 @@ fn default_tcp_tls() -> TcpTlsConfig {
 }
 
 fn host_listen(host: &HostConfig) -> ListenConfig {
-    host.listen
-        .as_ref()
-        .and_then(|value| serde_yaml::from_value::<ListenConfig>(value.clone()).ok())
-        .unwrap_or_else(default_listen)
+    host.listen.clone().unwrap_or_else(default_listen)
 }
 
 fn set_host_listen(host: &mut HostConfig, listen: ListenConfig) {
-    host.listen = Some(serde_yaml::to_value(listen).expect("listen serializes"));
+    host.listen = Some(listen);
 }
 
 fn opt_ssl(host: &HostConfig) -> SslConfig {

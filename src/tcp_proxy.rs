@@ -42,8 +42,8 @@ pub struct TcpProxyStats {
 
 /// Backend state with health tracking
 pub struct BackendState {
-    /// Backend address
-    pub addr: SocketAddr,
+    /// Backend address, `host:port`
+    pub addr: String,
     /// Original configured weight
     pub base_weight: u32,
     /// Current effective weight (adjusted by health/latency)
@@ -112,7 +112,7 @@ impl LatencyWindow {
 impl BackendState {
     fn new(backend: &ResolvedBackend) -> Self {
         Self {
-            addr: backend.addr,
+            addr: backend.addr.clone(),
             base_weight: backend.weight,
             effective_weight: AtomicU32::new(backend.weight),
             healthy: AtomicBool::new(true), // Start healthy, prove otherwise
@@ -203,6 +203,35 @@ fn load_tls_config(tls_config: &ResolvedTcpTlsConfig) -> anyhow::Result<Arc<rust
     Ok(Arc::new(config))
 }
 
+/// Copy until EOF, then pass the EOF on
+async fn copy_one_way(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    copied: &AtomicU64,
+    last_activity: &parking_lot::Mutex<Instant>,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        *last_activity.lock() = Instant::now();
+        if n == 0 {
+            return to.shutdown().await;
+        }
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            let written = to.write(rest).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            rest = &rest[written..];
+            *last_activity.lock() = Instant::now();
+        }
+        // TLS streams buffer writes
+        to.flush().await?;
+        copied.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
 /// TCP proxy for a single listener
 pub struct TcpProxy {
     /// Listen address
@@ -251,9 +280,15 @@ impl TcpProxy {
         }))
     }
 
-    /// Run the TCP proxy
-    pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
-        let listener = TcpListener::bind(self.addr).await?;
+    /// Open the listening socket
+    pub async fn bind(&self) -> anyhow::Result<TcpListener> {
+        TcpListener::bind(self.addr)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot listen on {}: {}", self.addr, e))
+    }
+
+    /// Accept and proxy connections
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
 
         let tls_mode = match (&self.tls_acceptor, self.tls_config.as_ref().map(|c| c.transparent_upgrade)) {
             (Some(_), Some(true)) => "TLS with transparent upgrade",
@@ -447,7 +482,7 @@ impl TcpProxy {
         let start = Instant::now();
         let mut backend_stream = match tokio::time::timeout(
             self.health_config.connect_timeout,
-            TcpStream::connect(backend.addr),
+            TcpStream::connect(&backend.addr),
         ).await {
             Ok(Ok(s)) => {
                 backend.record_latency(start.elapsed());
@@ -488,61 +523,34 @@ impl TcpProxy {
         C: AsyncRead + AsyncWrite + Unpin,
         B: AsyncRead + AsyncWrite + Unpin,
     {
-        let io_timeout = self.health_config.io_timeout;
+        let (client_read, client_write) = tokio::io::split(client);
+        let (backend_read, backend_write) = tokio::io::split(backend);
+        let sent = AtomicU64::new(0);
+        let received = AtomicU64::new(0);
+        // Traffic in either direction keeps the connection alive.
+        let last_activity = parking_lot::Mutex::new(Instant::now());
 
-        let (mut client_read, mut client_write) = tokio::io::split(client);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend);
-
-        // Copy client -> backend
-        let client_to_backend = async {
-            let mut total = 0u64;
-            let mut buf = vec![0u8; 64 * 1024]; // 64KB buffer
-
+        let idle = async {
             loop {
-                let n = match tokio::time::timeout(io_timeout, client_read.read(&mut buf)).await {
-                    Ok(Ok(0)) => break, // EOF
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => return Err(anyhow::anyhow!("Client read error: {}", e)),
-                    Err(_) => break, // Timeout, end gracefully
-                };
-
-                if let Err(e) = tokio::time::timeout(io_timeout, backend_write.write_all(&buf[..n])).await {
-                    return Err(anyhow::anyhow!("Backend write error: {:?}", e));
+                let deadline = *last_activity.lock() + self.health_config.io_timeout;
+                if Instant::now() >= deadline {
+                    return;
                 }
-                total += n as u64;
+                tokio::time::sleep_until(deadline.into()).await;
             }
-
-            let _ = backend_write.shutdown().await;
-            Ok(total)
         };
 
-        // Copy backend -> client
-        let backend_to_client = async {
-            let mut total = 0u64;
-            let mut buf = vec![0u8; 64 * 1024]; // 64KB buffer
+        tokio::select! {
+            result = async {
+                tokio::try_join!(
+                    copy_one_way(client_read, backend_write, &sent, &last_activity),
+                    copy_one_way(backend_read, client_write, &received, &last_activity),
+                )
+            } => { result?; }
+            _ = idle => debug!("Closing idle TCP connection"),
+        }
 
-            loop {
-                let n = match tokio::time::timeout(io_timeout, backend_read.read(&mut buf)).await {
-                    Ok(Ok(0)) => break, // EOF
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => return Err(anyhow::anyhow!("Backend read error: {}", e)),
-                    Err(_) => break, // Timeout, end gracefully
-                };
-
-                if let Err(e) = tokio::time::timeout(io_timeout, client_write.write_all(&buf[..n])).await {
-                    return Err(anyhow::anyhow!("Client write error: {:?}", e));
-                }
-                total += n as u64;
-            }
-
-            let _ = client_write.shutdown().await;
-            Ok(total)
-        };
-
-        // Run both directions concurrently
-        let (sent_result, received_result) = tokio::join!(client_to_backend, backend_to_client);
-
-        Ok((sent_result.unwrap_or(0), received_result.unwrap_or(0)))
+        Ok((sent.into_inner(), received.into_inner()))
     }
 
     /// Background health check loop
@@ -554,8 +562,7 @@ impl TcpProxy {
             tokio::time::sleep(interval).await;
 
             for backend in &self.backends {
-                let addr = backend.addr;
-                let backend = Arc::clone(backend);
+                let addr = &backend.addr;
                 let healthy_threshold = self.health_config.healthy_threshold;
                 let unhealthy_threshold = self.health_config.unhealthy_threshold;
 
@@ -672,7 +679,7 @@ impl TcpProxy {
             .map(|b| {
                 let (mean_latency, _) = b.get_latency_stats();
                 BackendInfo {
-                    addr: b.addr,
+                    addr: b.addr.clone(),
                     healthy: b.healthy.load(Ordering::Relaxed),
                     base_weight: b.base_weight,
                     effective_weight: b.effective_weight.load(Ordering::Relaxed),
@@ -686,7 +693,7 @@ impl TcpProxy {
 /// Backend information for monitoring
 #[derive(Debug, Clone)]
 pub struct BackendInfo {
-    pub addr: SocketAddr,
+    pub addr: String,
     pub healthy: bool,
     pub base_weight: u32,
     pub effective_weight: u32,
