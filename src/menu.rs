@@ -271,15 +271,21 @@ impl MenuApp {
     }
 
     fn rebuild(&mut self) {
-        let old_kind = self.items.get(self.selected).map(|item| item.kind.clone());
+        let old = self
+            .selected_item()
+            .map(|item| (item.kind.clone(), item_owner(&self.items, self.selected)));
         self.items = build_items(&self.config);
         if self.items.is_empty() {
             self.selected = 0;
             return;
         }
 
-        self.selected = old_kind
-            .and_then(|kind| self.items.iter().position(|item| item.kind == kind))
+        self.selected = old
+            .and_then(|(kind, owner)| {
+                (0..self.items.len()).find(|&index| {
+                    self.items[index].kind == kind && item_owner(&self.items, index) == owner
+                })
+            })
             .unwrap_or(self.selected.min(self.items.len().saturating_sub(1)));
     }
 
@@ -1309,19 +1315,7 @@ impl MenuApp {
     }
 
     fn context_from_list_field(&self, field: ListFieldId) -> (Option<String>, Option<String>) {
-        let host = nearest_host(&self.items, self.selected);
-        let path = nearest_path(&self.items, self.selected).map(|(_, path)| path);
-        match field {
-            ListFieldId::GlobalHeaderSet
-            | ListFieldId::GlobalHeaderSetIfEmpty
-            | ListFieldId::GlobalHeaderMerge
-            | ListFieldId::GlobalHeaderUnset => (None, None),
-            ListFieldId::HostHeaderSet
-            | ListFieldId::HostHeaderSetIfEmpty
-            | ListFieldId::HostHeaderMerge
-            | ListFieldId::HostHeaderUnset => (host, None),
-            _ => (host, path),
-        }
+        list_owner(&self.items, self.selected, field)
     }
 }
 
@@ -2861,6 +2855,41 @@ fn nearest_host(items: &[MenuItem], selected: usize) -> Option<String> {
         })
 }
 
+/// The host and path a header list at `index` belongs to
+fn list_owner(
+    items: &[MenuItem],
+    index: usize,
+    field: ListFieldId,
+) -> (Option<String>, Option<String>) {
+    match field {
+        ListFieldId::GlobalHeaderSet
+        | ListFieldId::GlobalHeaderSetIfEmpty
+        | ListFieldId::GlobalHeaderMerge
+        | ListFieldId::GlobalHeaderUnset => (None, None),
+        ListFieldId::HostHeaderSet
+        | ListFieldId::HostHeaderSetIfEmpty
+        | ListFieldId::HostHeaderMerge
+        | ListFieldId::HostHeaderUnset => (nearest_host(items, index), None),
+        _ => (
+            nearest_host(items, index),
+            nearest_path(items, index).map(|(_, path)| path),
+        ),
+    }
+}
+
+/// The host and path of an item whose kind does not name them, and so repeats in the list
+fn item_owner(items: &[MenuItem], index: usize) -> (Option<String>, Option<String>) {
+    match items[index].kind {
+        ItemKind::Section(SectionKind::HostPaths | SectionKind::HostBackends) => {
+            (nearest_host(items, index), None)
+        }
+        ItemKind::Section(SectionKind::HeaderList(field)) | ItemKind::ListValue(field, _) => {
+            list_owner(items, index, field)
+        }
+        _ => (None, None),
+    }
+}
+
 fn nearest_path(items: &[MenuItem], selected: usize) -> Option<(String, String)> {
     items[..=selected.min(items.len().saturating_sub(1))]
         .iter()
@@ -3043,6 +3072,57 @@ mod tests {
     }
 
     const VALID: &str = "hosts:\n  \"a:80\":\n    listen: {port: 80}\n    paths: {\"/\": {status: ON}, \"/b\": {status: ON}}\n  \"b:80\": {}\n";
+
+    #[test]
+    fn changes_keep_the_selected_row() {
+        let press = |app: &mut MenuApp, keys: &[KeyCode]| {
+            for key in keys {
+                app.handle_key(KeyEvent::from(*key)).unwrap();
+            }
+        };
+        // Rows that look the same under every host or path
+        for kind in [
+            ItemKind::Section(SectionKind::HostPaths),
+            ItemKind::Section(SectionKind::HostBackends),
+            ItemKind::Section(SectionKind::HeaderList(ListFieldId::HostHeaderSet)),
+            ItemKind::Section(SectionKind::HeaderList(ListFieldId::PathHeaderSet)),
+        ] {
+            let count = app(VALID, Path::new("x")).items.iter().filter(|i| i.kind == kind).count();
+            assert!(count > 1, "{kind:?}");
+            for nth in 0..count {
+                let mut app = app(VALID, Path::new("x"));
+                let rows = |app: &MenuApp| -> Vec<usize> {
+                    (0..app.items.len()).filter(|&i| app.items[i].kind == kind).collect()
+                };
+                app.selected = rows(&app)[nth];
+                let edits: &[KeyCode] = match kind {
+                    ItemKind::Section(SectionKind::HostPaths) => &[KeyCode::Char('x')],
+                    _ => &[],
+                };
+                press(&mut app, &[KeyCode::Char('a')]);
+                press(&mut app, edits);
+                press(&mut app, &[KeyCode::Enter]);
+                assert!(app.dirty, "{kind:?}: {}", app.status);
+                assert_eq!(app.selected, rows(&app)[nth], "{kind:?} number {nth}");
+            }
+        }
+
+        // Deleting the only value must not lead to a value of another host.
+        let mut app = app(VALID, Path::new("x"));
+        for host in ["a:80", "b:80"] {
+            let host = Some(host.to_string());
+            let target = EditTarget::AddListValue(ListFieldId::HostHeaderSet, host, None);
+            app.apply_edit(target, "X-A: b".to_string()).unwrap();
+        }
+        app.rebuild();
+        let value = ItemKind::ListValue(ListFieldId::HostHeaderSet, 0);
+        app.selected = app.items.iter().rposition(|i| i.kind == value).unwrap();
+        let before = app.selected;
+        press(&mut app, &[KeyCode::Char('d')]);
+        assert_eq!(app.selected, before);
+        assert!(app.config.hosts["b:80"].header_set.0.is_empty());
+        assert_eq!(app.config.hosts["a:80"].header_set.0.len(), 1);
+    }
 
     #[test]
     fn passwords_survive_editing() {
