@@ -37,7 +37,6 @@ fn c0_harness_auth_control() {
 }
 
 #[test]
-#[ignore = "C1"]
 fn c1_auth_not_bypassed_by_path_spelling() {
     let tree = Tree::new(&[("private/x", CANARY), ("a/y", "y")]);
     let port = free_port();
@@ -55,7 +54,6 @@ fn c1_auth_not_bypassed_by_path_spelling() {
 }
 
 #[test]
-#[ignore = "C2"]
 fn c2_host_header_cannot_select_another_listener() {
     let (public, internal) = (free_port(), free_port());
     let secret = Tree::new(&[("index.html", CANARY)]);
@@ -212,7 +210,6 @@ fn c7_bind_failure_exits_nonzero() {
 }
 
 #[test]
-#[ignore = "H1"]
 fn h1_no_public_cache_control_is_invented() {
     let backend = Backend::ok("private page");
     let port = free_port();
@@ -221,7 +218,6 @@ fn h1_no_public_cache_control_is_invented() {
 }
 
 #[test]
-#[ignore = "H2"]
 fn h2_connection_header_cannot_strip_trusted_headers() {
     let backend = Backend::ok("ok");
     let port = free_port();
@@ -237,7 +233,6 @@ fn h2_connection_header_cannot_strip_trusted_headers() {
 }
 
 #[test]
-#[ignore = "H3"]
 fn h3_body_limit_applies_to_large_uploads() {
     let backend = Backend::ok("ok");
     let port = free_port();

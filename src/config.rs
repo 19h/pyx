@@ -930,6 +930,8 @@ pub struct TlsListenerConfig {
 /// Resolved host configuration
 #[derive(Debug, Clone)]
 pub struct ResolvedHost {
+    /// Listener this host is bound to
+    pub listen: Option<SocketAddr>,
     pub routes: Vec<ResolvedRoute>,
     pub headers: HeaderRules,
 }
@@ -1124,6 +1126,8 @@ impl Config {
             // Parse host:port from name
             let (_hostname, _port) = parse_host_port(host_name)?;
 
+            let mut listen = None;
+
             // Resolve listen config
             if let Some(listen_value) = &host_config.listen {
                 if let Ok(listen_config) =
@@ -1175,6 +1179,7 @@ impl Config {
                     }
 
                     // Handle HTTP listeners
+                    listen = Some(addr);
                     if !seen_addrs.contains(&addr) {
                         seen_addrs.insert(addr);
                         let tls_config = if let Some(ssl) = &listen_config.ssl {
@@ -1307,6 +1312,7 @@ impl Config {
             }
 
             let resolved_host = Arc::new(ResolvedHost {
+                listen,
                 routes,
                 headers: host_headers,
             });

@@ -101,7 +101,6 @@ fn chunked(body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "H3/M-proxy: limits and 413"]
 fn body_limit_is_exact_for_every_framing() {
     for limit in [1000usize, 1024 * 1024, 1024 * 1024 + 500] {
         let b = Backend::ok("ok");
@@ -118,9 +117,8 @@ fn body_limit_is_exact_for_every_framing() {
 }
 
 #[test]
-#[ignore = "M-proxy: error statuses and leaked detail"]
 fn broken_backends_give_clean_errors() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let closed = free_port();
     let mut wrong = Vec::new();
     for (name, script, want) in [
         ("refused", None, 502),

@@ -126,7 +126,13 @@ impl ReverseProxy {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
 
-        // Use streaming for large bodies or if Content-Length is unknown
+        // Framing guarantees the body is no longer than Content-Length, so checking the
+        // header is enough here. Bodies without one are checked while buffering.
+        if content_length.is_some_and(|len| len > self.config.max_body_size) {
+            return Err(ProxyError::BodyTooLarge);
+        }
+
+        // Use streaming for large bodies
         if content_length.map(|len| len >= STREAMING_THRESHOLD).unwrap_or(false) {
             return self.proxy_streaming(
                 request,
@@ -166,55 +172,16 @@ impl ReverseProxy {
         let upstream = parse_upstream_url(upstream_url, request.uri())?;
         let (host, port) = extract_host_port(&upstream)?;
         
-        // Prepare headers
-        let mut headers = request.headers().clone();
-
-        // Extract original host from request BEFORE modifying headers
-        // HTTP/2 uses :authority pseudo-header (may be in URI or headers), HTTP/1.1 uses Host header
-        let uri_authority = request.uri().authority().map(|a| a.to_string());
-        let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-        let authority_header = headers.get(":authority").and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-
-        let original_host = uri_authority.or(host_header).or(authority_header);
-
-        // Validate Host header
-        if let Some(host_hdr) = headers.get(header::HOST) {
-            if let Ok(host_str) = host_hdr.to_str() {
-                validate_host_header(host_str)?;
-            }
-        }
-
-        strip_forwarded_headers(&mut headers);
-
-        // Set host header
-        if preserve_host {
-            // Use original request host (from :authority or Host header)
-            if let Some(orig_host) = &original_host {
-                if let Ok(host_value) = HeaderValue::from_str(orig_host.as_str()) {
-                    headers.insert(header::HOST, host_value);
-                }
-            }
-        } else {
-            let host_with_port = if port == 80 || port == 443 {
-                host.clone()
-            } else {
-                format!("{}:{}", host, port)
-            };
-            if let Ok(host_value) = HeaderValue::from_str(&host_with_port) {
-                headers.insert(header::HOST, host_value);
-            }
-        }
-
-        add_forwarded_headers(&mut headers, client_scheme, original_host.as_deref());
-
-        if let Some(ip) = client_ip {
-            if let Ok(value) = HeaderValue::from_str(&ip.to_string()) {
-                headers.insert(HeaderName::from_static("x-forwarded-for"), value);
-            }
-        }
-
-        apply_request_headers(&mut headers, proxy_headers);
-        remove_hop_headers(&mut headers);
+        let headers = build_upstream_headers(
+            request.headers(),
+            request.uri(),
+            (&host, port),
+            preserve_host,
+            proxy_headers,
+            client_ip,
+            client_scheme,
+            false,
+        )?;
 
         // Build streaming request
         // When preserve_host is true, use origin-form (path only) to prevent backend from using URL
@@ -309,65 +276,16 @@ impl ReverseProxy {
             .uri(request_uri)
             .version(Version::HTTP_11);
 
-        // Copy headers
-        let mut headers = request.headers().clone();
-
-        // Extract original host from request BEFORE modifying headers
-        // HTTP/2 uses :authority pseudo-header (may be in URI or headers), HTTP/1.1 uses Host header
-        let uri_authority = request.uri().authority().map(|a| a.to_string());
-        let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-        let authority_header = headers.get(":authority").and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-
-        let original_host = uri_authority.or(host_header).or(authority_header);
-
-        // Validate Host header to prevent injection attacks
-        if let Some(host_hdr) = headers.get(header::HOST) {
-            if let Ok(host_str) = host_hdr.to_str() {
-                validate_host_header(host_str)?;
-            }
-        }
-
-        // Remove untrusted X-Forwarded-* headers from client to prevent injection
-        strip_forwarded_headers(&mut headers);
-
-        // Set or preserve host header
-        if preserve_host {
-            // Use original request host (from :authority or Host header)
-            if let Some(orig_host) = &original_host {
-                if let Ok(host_value) = HeaderValue::from_str(orig_host.as_str()) {
-                    headers.insert(header::HOST, host_value);
-                }
-            }
-        } else {
-            // Set Host to upstream
-            let host_with_port = if port == 80 || port == 443 {
-                host.clone()
-            } else {
-                format!("{}:{}", host, port)
-            };
-            if let Ok(host_value) = HeaderValue::from_str(&host_with_port) {
-                headers.insert(header::HOST, host_value);
-            }
-        }
-
-        // Add X-Forwarded headers (now trusted)
-        add_forwarded_headers(&mut headers, client_scheme, original_host.as_deref());
-
-        // Add X-Forwarded-For with client IP
-        if let Some(ip) = client_ip {
-            if let Ok(value) = HeaderValue::from_str(&ip.to_string()) {
-                headers.insert(
-                    HeaderName::from_static("x-forwarded-for"),
-                    value,
-                );
-            }
-        }
-
-        // Apply proxy header rules
-        apply_request_headers(&mut headers, proxy_headers);
-
-        // Remove hop-by-hop headers
-        remove_hop_headers(&mut headers);
+        let headers = build_upstream_headers(
+            request.headers(),
+            request.uri(),
+            (&host, port),
+            preserve_host,
+            proxy_headers,
+            client_ip,
+            client_scheme,
+            false,
+        )?;
 
         // Build final request
         for (name, value) in headers.iter() {
@@ -425,65 +343,16 @@ impl ReverseProxy {
         let upstream = parse_upstream_url(upstream_url, uri)?;
         let (host, port) = extract_host_port(&upstream)?;
 
-        // Prepare headers
-        let mut headers = headers;
-
-        // Extract original host from URI or headers BEFORE modifying headers
-        // HTTP/2+ uses :authority pseudo-header (may be in URI or headers), HTTP/1.1 uses Host header
-        let uri_authority = uri.authority().map(|a| a.to_string());
-        let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-        let authority_header = headers.get(":authority").and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-        let original_host = uri_authority.or(host_header).or(authority_header);
-
-        // Validate Host header
-        if let Some(host_hdr) = headers.get(header::HOST) {
-            if let Ok(host_str) = host_hdr.to_str() {
-                validate_host_header(host_str)?;
-            }
-        }
-
-        strip_forwarded_headers(&mut headers);
-
-        // Set host header
-        if preserve_host {
-            // Use original request host (from :authority or Host header)
-            if let Some(orig_host) = &original_host {
-                if let Ok(host_value) = HeaderValue::from_str(orig_host.as_str()) {
-                    headers.insert(header::HOST, host_value);
-                }
-            }
-        } else {
-            let host_with_port = if port == 80 || port == 443 {
-                host.clone()
-            } else {
-                format!("{}:{}", host, port)
-            };
-            if let Ok(host_value) = HeaderValue::from_str(&host_with_port) {
-                headers.insert(header::HOST, host_value);
-            }
-        }
-
-        // Add X-Forwarded-Proto using actual client scheme
-        if let Ok(value) = HeaderValue::from_str(client_scheme) {
-            headers.insert(HeaderName::from_static("x-forwarded-proto"), value);
-        }
-
-        // Add X-Forwarded-Host from ORIGINAL client host (not the possibly-modified Host header)
-        if let Some(orig_host) = &original_host {
-            if let Ok(value) = HeaderValue::from_str(orig_host) {
-                headers.insert(HeaderName::from_static("x-forwarded-host"), value);
-            }
-        }
-
-        // Add X-Forwarded-For with client IP
-        if let Some(ip) = client_ip {
-            if let Ok(value) = HeaderValue::from_str(&ip.to_string()) {
-                headers.insert(HeaderName::from_static("x-forwarded-for"), value);
-            }
-        }
-
-        apply_request_headers(&mut headers, proxy_headers);
-        remove_hop_headers(&mut headers);
+        let headers = build_upstream_headers(
+            &headers,
+            uri,
+            (&host, port),
+            preserve_host,
+            proxy_headers,
+            client_ip,
+            client_scheme,
+            false,
+        )?;
 
         // Build request
         // When preserve_host is true, use origin-form (path only) to prevent backend from using URL
@@ -674,67 +543,16 @@ impl ReverseProxy {
         let upstream = parse_upstream_url(upstream_url, uri)?;
         let (host, port) = extract_host_port(&upstream)?;
 
-        // Prepare headers - preserve WebSocket-specific headers
-        let mut headers = request_headers.clone();
-
-        // Debug: Check for Cookie header
-        tracing::debug!(
-            "WebSocket headers received - Cookie present: {}",
-            headers.contains_key("cookie")
-        );
-
-        // Extract original host
-        let uri_authority = uri.authority().map(|a| a.to_string());
-        let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-        let authority_header = headers.get(":authority").and_then(|h| h.to_str().ok().map(|s| s.to_string()));
-        let original_host = uri_authority.or(host_header).or(authority_header);
-
-        // Validate Host header
-        if let Some(host_hdr) = headers.get(header::HOST) {
-            if let Ok(host_str) = host_hdr.to_str() {
-                validate_host_header(host_str)?;
-            }
-        }
-
-        strip_forwarded_headers(&mut headers);
-
-        // Set host header
-        if preserve_host {
-            if let Some(orig_host) = &original_host {
-                if let Ok(host_value) = HeaderValue::from_str(orig_host.as_str()) {
-                    headers.insert(header::HOST, host_value);
-                }
-            }
-        } else {
-            let host_with_port = if port == 80 || port == 443 {
-                host.clone()
-            } else {
-                format!("{}:{}", host, port)
-            };
-            if let Ok(host_value) = HeaderValue::from_str(&host_with_port) {
-                headers.insert(header::HOST, host_value);
-            }
-        }
-
-        add_forwarded_headers(&mut headers, client_scheme, original_host.as_deref());
-
-        if let Some(ip) = client_ip {
-            if let Ok(value) = HeaderValue::from_str(&ip.to_string()) {
-                headers.insert(HeaderName::from_static("x-forwarded-for"), value);
-            }
-        }
-
-        apply_request_headers(&mut headers, proxy_headers);
-
-        // Use WebSocket-aware hop header removal (preserves Upgrade and Connection: Upgrade)
-        remove_hop_headers_for_websocket(&mut headers);
-
-        // Debug: Check if Cookie header survived
-        tracing::debug!(
-            "WebSocket headers after processing - Cookie present: {}, headers: {:?}",
-            headers.contains_key("cookie"),
-            headers.keys().collect::<Vec<_>>()
-        );
+        let headers = build_upstream_headers(
+            request_headers,
+            uri,
+            (&host, port),
+            preserve_host,
+            proxy_headers,
+            client_ip,
+            client_scheme,
+            true,
+        )?;
 
         // Build the upgrade request URI
         let request_uri = if preserve_host {
@@ -1119,6 +937,68 @@ fn validate_host_header(host: &str) -> Result<(), ProxyError> {
     Ok(())
 }
 
+/// Build the headers of an upstream request from those of the client.
+///
+/// SECURITY: everything the client controls, including the `Connection` list, is dealt
+/// with before trusted headers are added, so a client cannot remove or replace them.
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_headers(
+    client_headers: &HeaderMap,
+    uri: &Uri,
+    (host, port): (&str, u16),
+    preserve_host: bool,
+    rules: &HeaderRules,
+    client_ip: Option<std::net::IpAddr>,
+    client_scheme: &str,
+    websocket: bool,
+) -> Result<HeaderMap, ProxyError> {
+    let mut headers = client_headers.clone();
+
+    // HTTP/2 and 3 carry the host in the URI, HTTP/1.1 in the Host header
+    let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    if let Some(host_header) = host_header {
+        validate_host_header(host_header)?;
+    }
+    let original_host = uri
+        .authority()
+        .map(|a| a.as_str())
+        .or(host_header)
+        .map(str::to_string);
+
+    strip_forwarded_headers(&mut headers);
+    if websocket {
+        remove_hop_headers_for_websocket(&mut headers);
+    } else {
+        remove_hop_headers(&mut headers);
+    }
+
+    let upstream_host = if preserve_host {
+        original_host.clone()
+    } else if port == 80 || port == 443 {
+        Some(host.to_string())
+    } else {
+        Some(format!("{}:{}", host, port))
+    };
+    if let Some(value) = upstream_host.and_then(|h| HeaderValue::from_str(&h).ok()) {
+        headers.insert(header::HOST, value);
+    }
+
+    add_forwarded_headers(&mut headers, client_scheme, original_host.as_deref());
+    if let Some(value) = client_ip.and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
+        headers.insert(HeaderName::from_static("x-forwarded-for"), value);
+    }
+
+    apply_request_headers(&mut headers, rules);
+
+    // Message framing belongs to pyx, not to header rules.
+    headers.remove(header::TRANSFER_ENCODING);
+    if !websocket {
+        headers.remove(header::CONNECTION);
+    }
+
+    Ok(headers)
+}
+
 /// Strip untrusted X-Forwarded-* headers from client
 fn strip_forwarded_headers(headers: &mut HeaderMap) {
     headers.remove("x-forwarded-for");
@@ -1247,6 +1127,19 @@ pub enum ProxyError {
 
     #[error("request timeout")]
     Timeout,
+}
+
+impl ProxyError {
+    /// Status to report to the client
+    pub fn status_code(&self) -> http::StatusCode {
+        use http::StatusCode;
+        match self {
+            Self::Request(_) | Self::Body(_) => StatusCode::BAD_REQUEST,
+            Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::InvalidUpstream(_) | Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+        }
+    }
 }
 
 #[cfg(test)]

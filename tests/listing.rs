@@ -137,7 +137,6 @@ fn parent_links() {
 }
 
 #[test]
-#[ignore = "M-static: listings ignore dot segments"]
 fn dot_segments_do_not_confuse_the_listing() {
     let tree = Tree::new(&[("a/x", ""), ("b/y", "")]);
     let port = free_port();

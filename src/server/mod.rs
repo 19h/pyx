@@ -313,10 +313,13 @@ impl Server {
                 let result = if let Some(acceptor) = tls_acceptor {
                     server
                         .clone()
-                        .handle_tls_connection(stream, peer_addr, acceptor)
+                        .handle_tls_connection(stream, addr, peer_addr, acceptor)
                         .await
                 } else {
-                    server.clone().handle_connection(stream, peer_addr).await
+                    server
+                        .clone()
+                        .handle_connection(stream, addr, peer_addr)
+                        .await
                 };
 
                 if let Err(e) = result {
@@ -338,6 +341,7 @@ impl Server {
     async fn handle_connection(
         self: Arc<Self>,
         stream: TcpStream,
+        listener: SocketAddr,
         peer_addr: SocketAddr,
     ) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
@@ -360,7 +364,7 @@ impl Server {
                     async move {
                         tokio::time::timeout(
                             Duration::from_secs(120),
-                            server.handle_request(req, peer_addr, false),
+                            server.handle_request(req, listener, peer_addr, false),
                         )
                         .await
                         .unwrap_or_else(|_| {
@@ -382,6 +386,7 @@ impl Server {
     async fn handle_tls_connection(
         self: Arc<Self>,
         stream: TcpStream,
+        listener: SocketAddr,
         peer_addr: SocketAddr,
         acceptor: TlsAcceptor,
     ) -> anyhow::Result<()> {
@@ -410,7 +415,7 @@ impl Server {
         if !self.config.http2.enabled {
             // HTTP/2 disabled, always use HTTP/1.1
             return self
-                .handle_http1_tls_connection(tls_stream, peer_addr)
+                .handle_http1_tls_connection(tls_stream, listener, peer_addr)
                 .await;
         }
 
@@ -423,9 +428,9 @@ impl Server {
         trace!("TLS connection from {} using {:?}", peer_addr, protocol);
 
         match protocol {
-            NegotiatedProtocol::H2 => self.handle_http2_connection(tls_stream, peer_addr).await,
+            NegotiatedProtocol::H2 => self.handle_http2_connection(tls_stream, listener, peer_addr).await,
             NegotiatedProtocol::Http1 => {
-                self.handle_http1_tls_connection(tls_stream, peer_addr)
+                self.handle_http1_tls_connection(tls_stream, listener, peer_addr)
                     .await
             }
         }
@@ -435,6 +440,7 @@ impl Server {
     async fn handle_http1_tls_connection<S>(
         self: Arc<Self>,
         tls_stream: S,
+        listener: SocketAddr,
         peer_addr: SocketAddr,
     ) -> anyhow::Result<()>
     where
@@ -458,7 +464,7 @@ impl Server {
                     async move {
                         tokio::time::timeout(
                             Duration::from_secs(120),
-                            server.handle_request(req, peer_addr, true),
+                            server.handle_request(req, listener, peer_addr, true),
                         )
                         .await
                         .unwrap_or_else(|_| {
@@ -480,6 +486,7 @@ impl Server {
     async fn handle_http2_connection<S>(
         self: Arc<Self>,
         stream: S,
+        listener: SocketAddr,
         peer_addr: SocketAddr,
     ) -> anyhow::Result<()>
     where
@@ -511,7 +518,7 @@ impl Server {
                     async move {
                         tokio::time::timeout(
                             Duration::from_secs(120),
-                            server.handle_request(req, peer_addr, true),
+                            server.handle_request(req, listener, peer_addr, true),
                         )
                         .await
                         .unwrap_or_else(|_| {
@@ -532,13 +539,24 @@ impl Server {
     async fn handle_request(
         self: Arc<Self>,
         mut request: Request<Incoming>,
+        listener: SocketAddr,
         peer_addr: SocketAddr,
         is_tls: bool,
     ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
 
+        // SECURITY: everything below must see the same path that is authorised.
+        match crate::request_path::normalize_uri(request.uri()) {
+            Ok(uri) => *request.uri_mut() = uri,
+            Err(e) => {
+                debug!("Rejected path {:?}: {}", request.uri().path(), e);
+                let resp = error_response(StatusCode::BAD_REQUEST, &e.to_string());
+                return Ok(resp.map(|body| body.map_err(|e| match e {}).boxed()));
+            }
+        }
+
         // HTTP/2 uses :authority pseudo-header, HTTP/1.1 uses Host header
-        let raw_host = request
+        let host = request
             .uri()
             .authority()
             .map(|a| a.as_str())
@@ -549,23 +567,6 @@ impl Server {
                     .and_then(|h: &HeaderValue| h.to_str().ok())
             })
             .unwrap_or("");
-
-        // SECURITY: Normalize host by appending default port if missing.
-        // This ensures HTTP requests route to :80 configs and HTTPS to :443 configs,
-        // preventing HTTP requests from accessing HTTPS-only paths.
-        //
-        // Example: Request to http://example.com/secret should route to example.com:80,
-        // not fall through to example.com:443 via hostname-only lookup.
-        let host: std::borrow::Cow<'_, str> = if raw_host.contains(':') {
-            // Host already has a port
-            std::borrow::Cow::Borrowed(raw_host)
-        } else if raw_host.is_empty() {
-            std::borrow::Cow::Borrowed(raw_host)
-        } else {
-            // Append default port based on TLS status
-            let default_port = if is_tls { 443 } else { 80 };
-            std::borrow::Cow::Owned(format!("{}:{}", raw_host, default_port))
-        };
 
         let path = request.uri().path();
 
@@ -589,7 +590,7 @@ impl Server {
         );
 
         // Route the request
-        let result = match self.router.route(&host, path) {
+        let result = match self.router.route(listener, host, path) {
             Some(r) => r,
             None => {
                 debug!("No route for {} {}", host, path);
@@ -618,7 +619,9 @@ impl Server {
             Err(e) => {
                 warn!("Request error: {}", e);
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                let resp = error_response(StatusCode::BAD_GATEWAY, &format!("Proxy error: {}", e));
+                // Details stay in the log; they can name internal hosts.
+                let status = e.status_code();
+                let resp = error_response(status, status.canonical_reason().unwrap_or("Error"));
                 resp.map(|body| body.map_err(|e| match e {}).boxed())
             }
         };

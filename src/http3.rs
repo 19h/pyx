@@ -142,7 +142,7 @@ impl Http3Server {
                             .fetch_add(1, Ordering::Relaxed);
 
                         let peer_addr = connection.remote_address();
-                        if let Err(e) = server.handle_connection(connection, peer_addr).await {
+                        if let Err(e) = server.handle_connection(connection, addr, peer_addr).await {
                             trace!("HTTP/3 connection error: {}", e);
                             server.stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
@@ -241,6 +241,7 @@ impl Http3Server {
     async fn handle_connection(
         &self,
         connection: quinn::Connection,
+        listener: SocketAddr,
         peer_addr: SocketAddr,
     ) -> anyhow::Result<()> {
         trace!("HTTP/3 connection from {}", peer_addr);
@@ -268,7 +269,7 @@ impl Http3Server {
                         match resolver.resolve_request().await {
                             Ok((request, stream)) => {
                                 if let Err(e) = handle_request(
-                                    request, stream, peer_addr, router, proxy, config,
+                                    request, stream, listener, peer_addr, router, proxy, config,
                                 )
                                 .await
                                 {
@@ -303,6 +304,7 @@ impl Http3Server {
 async fn handle_request<S>(
     mut request: Request<()>,
     mut stream: RequestStream<S, Bytes>,
+    listener: SocketAddr,
     peer_addr: SocketAddr,
     router: Arc<Router>,
     proxy: Arc<ReverseProxy>,
@@ -311,11 +313,32 @@ async fn handle_request<S>(
 where
     S: h3::quic::BidiStream<Bytes> + Send + 'static,
 {
+    // SECURITY: everything below must see the same path that is authorised.
+    match crate::request_path::normalize_uri(request.uri()) {
+        Ok(uri) => *request.uri_mut() = uri,
+        Err(e) => {
+            let response = Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(())
+                .unwrap();
+            stream.send_response(response).await?;
+            stream.send_data(Bytes::from(e.to_string())).await?;
+            stream.finish().await?;
+            return Ok(());
+        }
+    }
+
+    // :authority is held in the URI; clients may send Host instead.
     let host = request
-        .headers()
-        .get(http::header::HOST)
-        .or_else(|| request.headers().get(":authority"))
-        .and_then(|h| h.to_str().ok())
+        .uri()
+        .authority()
+        .map(|a| a.as_str())
+        .or_else(|| {
+            request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|h| h.to_str().ok())
+        })
         .unwrap_or("");
 
     let path = request.uri().path();
@@ -329,7 +352,7 @@ where
     );
 
     // Route the request
-    let result = match router.route(host, path) {
+    let result = match router.route(listener, host, path) {
         Some(r) => r,
         None => {
             debug!("No route for {} {}", host, path);

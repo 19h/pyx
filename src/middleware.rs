@@ -215,11 +215,8 @@ pub fn default_security_headers() -> HeaderRules {
             ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
             ("Referrer-Policy".to_string(), "strict-origin-when-cross-origin".to_string()),
             ("X-Frame-Options".to_string(), "SAMEORIGIN".to_string()),
-            // Cache-Control: only set if upstream doesn't provide it (use set_if_empty not merge)
-            (
-                "Cache-Control".to_string(),
-                "public, stale-while-revalidate=31536000, stale-if-error=31536000, max-age=7200, max-stale=86400".to_string(),
-            ),
+            // No Cache-Control: marking responses public could make shared caches
+            // store private pages.
             // CORS explicitly removed - admins should configure if needed
             // CSP removed from defaults - too strict, breaks directory listings and inline scripts
             // HSTS removed from defaults - should be opt-in as it locks users into HTTPS
@@ -982,15 +979,13 @@ mod tests {
                 .any(|(n, _)| n == "Referrer-Policy")
         );
 
-        // Cache-Control moved to set_if_empty to avoid duplication with upstream headers
-        assert!(rules.set_if_empty.iter().any(|(n, _)| n == "Cache-Control"));
+        assert!(!rules.set_if_empty.iter().any(|(n, _)| n == "Cache-Control"));
 
         // Check unset headers
         assert!(rules.unset.contains(&"X-Powered-By".to_string()));
         assert!(rules.unset.contains(&"Via".to_string()));
         assert!(rules.unset.contains(&"x-varnish".to_string()));
 
-        // Merge should be empty (Cache-Control moved to set_if_empty)
         assert!(rules.merge.is_empty());
     }
 

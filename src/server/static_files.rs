@@ -8,6 +8,7 @@
 //! - Range request support
 //! - Conditional requests (If-Modified-Since, ETag)
 
+use crate::request_path::strip_route;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{header, Method, Request, Response, StatusCode};
@@ -45,7 +46,7 @@ pub async fn serve_static<B>(
 
     // Get request path and strip the matched route prefix
     let full_path = request.uri().path();
-    let request_path = strip_prefix(full_path, &config.prefix);
+    let request_path = strip_route(full_path, &config.prefix);
     let file_path = resolve_path(&config.root, request_path)?;
 
     // Check if path is a directory
@@ -580,25 +581,6 @@ fn get_file_icon(name: &str) -> &'static str {
 }
 
 /// Resolve and sanitize file path
-/// Strip the route prefix from the request path
-fn strip_prefix<'a>(path: &'a str, prefix: &str) -> &'a str {
-    // Handle root prefix specially
-    if prefix == "/" {
-        return path.strip_prefix('/').unwrap_or(path);
-    }
-
-    // Handle both with and without trailing slash
-    let prefix_trimmed = prefix.trim_end_matches('/');
-
-    if path.starts_with(prefix_trimmed) {
-        let remainder = &path[prefix_trimmed.len()..];
-        // Strip leading slash from remainder if present
-        remainder.strip_prefix('/').unwrap_or(remainder)
-    } else {
-        path
-    }
-}
-
 fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileError> {
     // Split the *raw* (still percent-encoded) path on '/' and decode each segment
     // individually. Per RFC 3986, '/' is the only path delimiter, so a
@@ -823,7 +805,7 @@ pub async fn serve_static_h3<B>(
 
     // Get request path and strip the matched route prefix
     let full_path = request.uri().path();
-    let request_path = strip_prefix(full_path, &config.prefix);
+    let request_path = strip_route(full_path, &config.prefix);
     let file_path = resolve_path(&config.root, request_path)?;
 
     // Check if path is a directory
@@ -1828,21 +1810,21 @@ mod tests {
     #[test]
     fn test_strip_prefix() {
         // Root prefix
-        assert_eq!(strip_prefix("/foo/bar", "/"), "foo/bar");
-        assert_eq!(strip_prefix("/", "/"), "");
+        assert_eq!(strip_route("/foo/bar", "/"), "foo/bar");
+        assert_eq!(strip_route("/", "/"), "");
 
         // Exact match with trailing slash
-        assert_eq!(strip_prefix("/yolo/Downloads", "/yolo/"), "Downloads");
-        assert_eq!(strip_prefix("/yolo/Downloads/", "/yolo/"), "Downloads/");
-        assert_eq!(strip_prefix("/yolo/", "/yolo/"), "");
+        assert_eq!(strip_route("/yolo/Downloads", "/yolo/"), "Downloads");
+        assert_eq!(strip_route("/yolo/Downloads/", "/yolo/"), "Downloads/");
+        assert_eq!(strip_route("/yolo/", "/yolo/"), "");
 
         // Match without trailing slash in prefix
-        assert_eq!(strip_prefix("/yolo/Downloads", "/yolo"), "Downloads");
-        assert_eq!(strip_prefix("/yolo/Downloads/file.txt", "/yolo"), "Downloads/file.txt");
-        assert_eq!(strip_prefix("/yolo", "/yolo"), "");
+        assert_eq!(strip_route("/yolo/Downloads", "/yolo"), "Downloads");
+        assert_eq!(strip_route("/yolo/Downloads/file.txt", "/yolo"), "Downloads/file.txt");
+        assert_eq!(strip_route("/yolo", "/yolo"), "");
 
         // No match - return original
-        assert_eq!(strip_prefix("/other/path", "/yolo"), "/other/path");
+        assert_eq!(strip_route("/other/path", "/yolo"), "/other/path");
     }
 
     #[test]

@@ -165,6 +165,8 @@ impl AcmeManager {
         let account_path = self.config.cache_dir.join(ACCOUNT_FILE);
 
         if account_path.exists() {
+            // Older versions created this file with default permissions.
+            restrict_permissions(&account_path)?;
             let content = fs::read_to_string(&account_path)?;
             let credentials: AccountCredentials = serde_json::from_str(&content)?;
             return Ok(Account::builder()?.from_credentials(credentials).await?);
@@ -189,7 +191,10 @@ impl AcmeManager {
             )
             .await?;
 
-        fs::write(account_path, serde_json::to_string_pretty(&credentials)?)?;
+        write_private(
+            &account_path,
+            serde_json::to_string_pretty(&credentials)?.as_bytes(),
+        )?;
         Ok(account)
     }
 
@@ -241,8 +246,8 @@ impl AcmeManager {
             fs::create_dir_all(parent)?;
         }
 
-        fs::write(&domain.cert_path, &cert_chain_pem)?;
-        fs::write(&domain.key_path, &private_key_pem)?;
+        write_private(&domain.key_path, private_key_pem.as_bytes())?;
+        write_private(&domain.cert_path, cert_chain_pem.as_bytes())?;
         self.tls_manager
             .load_cert_pem(&domain.hostname, &cert_chain_pem, &private_key_pem)?;
 
@@ -283,6 +288,40 @@ impl AcmeManager {
     }
 }
 
+/// Replace `path` atomically with a file only the owner can read.
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    // Leftover from a crash; create_new below refuses to reuse a file or follow a link.
+    let _ = fs::remove_file(&tmp);
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let result = options
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(contents)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn restrict_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+
 fn certificate_not_after(path: &Path) -> anyhow::Result<SystemTime> {
     let cert_file = fs::File::open(path)?;
     let mut reader = BufReader::new(cert_file);
@@ -306,4 +345,24 @@ fn sanitize_domain(domain: &str) -> String {
             _ => '_',
         })
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn private_files_are_owner_only_even_when_replacing_open_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.pem");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private(&path, b"new").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "temporary file left behind");
+    }
 }

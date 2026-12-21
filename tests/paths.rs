@@ -95,7 +95,6 @@ fn backend_view(target: &str) -> String {
 }
 
 #[test]
-#[ignore = "C1"]
 fn static_protected_file_never_leaks() {
     let (tree, port) = (tree(), free_port());
     let _pyx = Pyx::start(&site(&tree, port, 1), &[port]);
@@ -106,7 +105,6 @@ fn static_protected_file_never_leaks() {
 }
 
 #[test]
-#[ignore = "C1"]
 fn proxied_protected_path_never_reaches_backend() {
     let (tree, port, backend) = (tree(), free_port(), Backend::ok("ok"));
     let _pyx = Pyx::start(&site(&tree, port, backend.port), &[port]);
@@ -174,7 +172,6 @@ fn size_limits_do_not_break_the_server() {
 }
 
 #[test]
-#[ignore = "M-static: %+f accepted as an escape"]
 fn only_two_hex_digits_form_an_escape() {
     let (tree, port) = (tree(), free_port());
     tree.file("root/n%+fx", b"literal");
@@ -201,6 +198,7 @@ proptest! {
         use pyx::config::*;
         let routes: Vec<String> = routes.into_iter().collect();
         let host = ResolvedHost {
+            listen: None,
             headers: HeaderRules::default(),
             routes: routes.iter().map(|p| ResolvedRoute {
                 path: p.clone(), action: RouteAction::Status, headers: HeaderRules::default(),

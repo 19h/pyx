@@ -5,13 +5,15 @@
 //! longest-prefix-wins matching behavior.
 
 use crate::config::{HeaderRules, MinifyConfig, ResolvedBasicAuth, ResolvedHost, RouteAction};
+use crate::request_path::MatchKey;
 use ahash::AHashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::trace;
 
 /// Route matcher for a single host
 pub struct RouteMatcher {
-    /// Routes sorted by path length (longest first)
+    /// Routes sorted by specificity (longest first)
     routes: Vec<RouteEntry>,
     /// Header rules for the host
     host_headers: HeaderRules,
@@ -21,6 +23,8 @@ pub struct RouteMatcher {
 struct RouteEntry {
     /// Path pattern (may be prefix)
     path: String,
+    /// Decoded form of `path`
+    key: MatchKey,
     /// Action to take
     action: RouteAction,
     /// Header rules
@@ -43,6 +47,7 @@ impl RouteMatcher {
             .iter()
             .map(|r| RouteEntry {
                 path: r.path.clone(),
+                key: MatchKey::new(&r.path),
                 action: r.action.clone(),
                 headers: r.headers.clone(),
                 proxy_headers: r.proxy_headers.clone(),
@@ -52,8 +57,8 @@ impl RouteMatcher {
             })
             .collect();
 
-        // Sort by path length descending for longest-prefix matching
-        routes.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        // Most specific first, for longest-prefix matching
+        routes.sort_by_key(|r| std::cmp::Reverse(r.key.specificity()));
 
         Self {
             routes,
@@ -61,71 +66,30 @@ impl RouteMatcher {
         }
     }
 
-    /// Match a request path to a route
+    /// Match a normalised request path to a route.
+    ///
+    /// SECURITY: if decoding `%2F` would select a different route, the upstream might
+    /// see a path other than the one authorised here, so nothing matches.
     pub fn match_path(&self, path: &str) -> Option<MatchResult> {
-        for route in &self.routes {
-            if self.path_matches(&route.path, path) {
-                return Some(MatchResult {
-                    action: route.action.clone(),
-                    headers: self.host_headers.merge_with(&route.headers),
-                    proxy_headers: route.proxy_headers.clone(),
-                    matched_path: route.path.clone(),
-                    auth: route.auth.clone(),
-                    expires: route.expires,
-                    minify: route.minify.clone(),
-                });
-            }
+        let key = MatchKey::new(path);
+        let index = self.find(&key)?;
+        if self.find(&key.with_slashes_decoded()) != Some(index) {
+            return None;
         }
-
-        // No match - try root path
-        for route in &self.routes {
-            if route.path == "/" {
-                return Some(MatchResult {
-                    action: route.action.clone(),
-                    headers: self.host_headers.merge_with(&route.headers),
-                    proxy_headers: route.proxy_headers.clone(),
-                    matched_path: route.path.clone(),
-                    auth: route.auth.clone(),
-                    expires: route.expires,
-                    minify: route.minify.clone(),
-                });
-            }
-        }
-
-        None
+        let route = &self.routes[index];
+        Some(MatchResult {
+            action: route.action.clone(),
+            headers: self.host_headers.merge_with(&route.headers),
+            proxy_headers: route.proxy_headers.clone(),
+            matched_path: route.path.clone(),
+            auth: route.auth.clone(),
+            expires: route.expires,
+            minify: route.minify.clone(),
+        })
     }
 
-    /// Check if a pattern matches a path
-    fn path_matches(&self, pattern: &str, path: &str) -> bool {
-        if pattern == "/" {
-            return true;
-        }
-
-        if path == pattern {
-            return true;
-        }
-
-        // Prefix match: pattern "/foo/" or "/foo" should match "/foo/bar"
-        if path.starts_with(pattern) {
-            // If pattern ends with /, it's already a directory prefix - match anything under it
-            if pattern.ends_with('/') {
-                return true;
-            }
-            // For patterns without trailing slash, ensure we match at path boundary
-            let remainder = &path[pattern.len()..];
-            return remainder.is_empty() || remainder.starts_with('/');
-        }
-
-        // Also check if path matches pattern without trailing slash
-        // e.g., pattern "/yolo/" should match path "/yolo"
-        if pattern.ends_with('/') {
-            let pattern_trimmed = pattern.trim_end_matches('/');
-            if path == pattern_trimmed {
-                return true;
-            }
-        }
-
-        false
+    fn find(&self, path: &MatchKey) -> Option<usize> {
+        self.routes.iter().position(|r| r.key.covers(path))
     }
 }
 
@@ -148,95 +112,88 @@ pub struct MatchResult {
     pub minify: Option<MinifyConfig>,
 }
 
+/// Split an optional port off a host name. Names compare in lower case, without a final dot.
+fn split_host(host: &str) -> (String, Option<u16>) {
+    let (name, port) = match host.rsplit_once(':') {
+        // A colon inside brackets belongs to an IPv6 address.
+        Some((name, port)) if !port.contains(']') => (name, port.parse().ok()),
+        _ => (host, None),
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    (name.to_ascii_lowercase(), port)
+}
+
+struct HostEntry {
+    /// Port in the configured name
+    port: Option<u16>,
+    /// Address the host is bound to
+    listen: Option<SocketAddr>,
+    matcher: RouteMatcher,
+}
+
+impl HostEntry {
+    /// Hosts without a usable `listen` are served on the port in their name,
+    /// or everywhere if they have neither.
+    fn is_bound_to(&self, listener: SocketAddr) -> bool {
+        match (self.listen, self.port) {
+            (Some(addr), _) => addr == listener,
+            (None, Some(port)) => port == listener.port(),
+            (None, None) => true,
+        }
+    }
+}
+
 /// Global router managing all hosts
 pub struct Router {
-    /// Host matchers indexed by host:port
-    hosts: AHashMap<String, Arc<RouteMatcher>>,
-    /// Default matcher for unknown hosts
-    default: Option<Arc<RouteMatcher>>,
+    /// Hosts indexed by name without port
+    hosts: AHashMap<String, Vec<HostEntry>>,
 }
 
 impl Router {
     /// Create a new router from resolved hosts
     pub fn new(hosts: &std::collections::HashMap<String, Arc<ResolvedHost>>) -> Self {
-        let mut host_matchers = AHashMap::new();
-        // Track which port was used for hostname-only entries to prefer :443 over :80
-        let mut hostname_ports: AHashMap<String, u16> = AHashMap::new();
+        let mut by_name: AHashMap<String, Vec<HostEntry>> = AHashMap::new();
 
-        // Sort keys for deterministic iteration order
-        let mut sorted_keys: Vec<_> = hosts.keys().collect();
-        sorted_keys.sort();
+        // Sort keys for deterministic order
+        let mut sorted: Vec<_> = hosts.iter().collect();
+        sorted.sort_by_key(|(name, _)| name.as_str());
 
-        for name in sorted_keys {
-            let host = &hosts[name];
-            let matcher = Arc::new(RouteMatcher::new(host));
-            host_matchers.insert(name.clone(), matcher.clone());
-
-            // Also index by just hostname (without port)
-            // Prefer :443 over :80 since HTTP/2 over TLS omits the default port
-            if let Some(idx) = name.rfind(':') {
-                let hostname = &name[..idx];
-                let port: u16 = name[idx + 1..].parse().unwrap_or(0);
-
-                let should_insert = match hostname_ports.get(hostname) {
-                    None => true,
-                    Some(&existing_port) => {
-                        // Prefer 443 over other ports, then prefer higher ports
-                        (port == 443 && existing_port != 443)
-                            || (existing_port != 443 && port > existing_port)
-                    }
-                };
-
-                if should_insert {
-                    host_matchers.insert(hostname.to_string(), matcher);
-                    hostname_ports.insert(hostname.to_string(), port);
-                }
-            }
+        for (name, host) in sorted {
+            let (hostname, port) = split_host(name);
+            by_name.entry(hostname).or_default().push(HostEntry {
+                port,
+                listen: host.listen,
+                matcher: RouteMatcher::new(host),
+            });
         }
 
-        Self {
-            hosts: host_matchers,
-            default: None,
-        }
+        Self { hosts: by_name }
     }
 
-    /// Route a request
-    pub fn route(&self, host: &str, path: &str) -> Option<MatchResult> {
-        // Try exact host:port match first
-        if let Some(matcher) = self.hosts.get(host) {
-            if let Some(result) = matcher.match_path(path) {
-                trace!("Matched {} {} -> {:?}", host, path, result.matched_path);
-                return Some(result);
-            }
-            // SECURITY: If exact host:port exists but path doesn't match, do NOT
-            // fallback to hostname-only. This prevents HTTP requests from accessing
-            // paths that are only configured on HTTPS hosts.
-            //
-            // Example: psychonautwiki.org:80 has "/" redirect, psychonautwiki.org:443
-            // has "/log-ingest". Without this check, HTTP requests to :80 for
-            // "/log-ingest" would fallback to the :443 config.
-            trace!("Exact host {} matched but no route for path {}", host, path);
-            return None;
-        }
+    /// Route a request that arrived on `listener`.
+    ///
+    /// SECURITY: `host` is chosen by the client, so only hosts bound to the listener that
+    /// accepted the connection are considered. The port in `host` only breaks ties.
+    pub fn route(&self, listener: SocketAddr, host: &str, path: &str) -> Option<MatchResult> {
+        let (hostname, port) = split_host(host);
+        let bound = || {
+            self.hosts
+                .get(&hostname)
+                .into_iter()
+                .flatten()
+                .filter(|h| h.is_bound_to(listener))
+        };
+        let entry = bound()
+            .find(|h| port.is_some() && h.port == port)
+            .or_else(|| bound().find(|h| h.port == Some(listener.port())))
+            .or_else(|| bound().next())?;
 
-        // Try hostname only (strip port) - but ONLY if exact host:port was not found.
-        // This supports HTTP/2 over TLS which omits the default port (443).
-        if let Some(idx) = host.rfind(':') {
-            let hostname = &host[..idx];
-            if let Some(matcher) = self.hosts.get(hostname) {
-                if let Some(result) = matcher.match_path(path) {
-                    trace!("Matched {} {} -> {:?}", hostname, path, result.matched_path);
-                    return Some(result);
-                }
-            }
+        let result = entry.matcher.match_path(path);
+        match &result {
+            Some(r) => trace!("Matched {} {} -> {:?}", host, path, r.matched_path),
+            None => trace!("Host {} matched but no route for path {}", host, path),
         }
-
-        // Try default
-        if let Some(matcher) = &self.default {
-            return matcher.match_path(path);
-        }
-
-        None
+        result
     }
 }
 
@@ -245,8 +202,70 @@ mod tests {
     use super::*;
     use crate::config::{ResolvedHost, ResolvedRoute};
 
+    /// Route on the listener whose port is in `host` (443 if absent).
+    fn route(router: &Router, host: &str, path: &str) -> Option<MatchResult> {
+        let port = split_host(host).1.unwrap_or(443);
+        router.route(SocketAddr::from(([0, 0, 0, 0], port)), host, path)
+    }
+
+    #[test]
+    fn hosts_are_only_served_on_their_listener() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let host = |listen: &str| {
+            let mut host = make_test_host();
+            host.listen = Some(addr(listen));
+            Arc::new(host)
+        };
+        let hosts = std::collections::HashMap::from([
+            ("Site.test:80".to_string(), host("0.0.0.0:80")),
+            ("admin.test".to_string(), host("127.0.0.1:9000")),
+            ("[::1]:80".to_string(), host("0.0.0.0:80")),
+        ]);
+        let router = Router::new(&hosts);
+        let ok = |l: &str, h: &str| router.route(addr(l), h, "/").is_some();
+        for name in [
+            "site.test",
+            "SITE.test:80",
+            "site.test.",
+            "site.test:8080",
+            "[::1]",
+            "[::1]:80",
+        ] {
+            assert!(ok("0.0.0.0:80", name), "{name}");
+            assert!(!ok("127.0.0.1:9000", name), "{name}");
+        }
+        for name in [
+            "admin.test",
+            "admin.test:9000",
+            "admin.test:80",
+            "ADMIN.test.",
+        ] {
+            assert!(ok("127.0.0.1:9000", name), "{name}");
+            assert!(!ok("0.0.0.0:80", name), "{name}");
+        }
+        assert!(!ok("0.0.0.0:80", ""));
+    }
+
+    #[test]
+    fn encoded_slash_cannot_hide_a_more_specific_route() {
+        let mut host = make_test_host();
+        host.routes.retain(|r| r.path == "/" || r.path == "/api");
+        assert_eq!(host.routes.len(), 2);
+        let matcher = RouteMatcher::new(&host);
+        assert!(matcher.match_path("/api%2Fusers").is_none());
+        assert_eq!(
+            matcher.match_path("/group%2Fproject").unwrap().matched_path,
+            "/"
+        );
+        assert_eq!(
+            matcher.match_path("//%61pi/x").unwrap().matched_path,
+            "/api"
+        );
+    }
+
     fn make_test_host() -> ResolvedHost {
         ResolvedHost {
+            listen: None,
             routes: vec![
                 ResolvedRoute {
                     path: "/".to_string(),
@@ -325,6 +344,7 @@ mod tests {
     #[test]
     fn test_longest_prefix_wins() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![
                 ResolvedRoute {
                     path: "/".to_string(),
@@ -386,6 +406,7 @@ mod tests {
     #[test]
     fn test_path_match_with_trailing_slash() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/api".to_string(),
                 action: RouteAction::Status,
@@ -410,6 +431,7 @@ mod tests {
     fn test_trailing_slash_pattern_matches_subpaths() {
         // Pattern WITH trailing slash should match all subpaths
         let host = ResolvedHost {
+            listen: None,
             routes: vec![
                 ResolvedRoute {
                     path: "/".to_string(),
@@ -468,6 +490,7 @@ mod tests {
     fn test_path_no_false_prefix_match() {
         // /api should NOT match /apikey
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/api".to_string(),
                 action: RouteAction::Status,
@@ -490,6 +513,7 @@ mod tests {
     #[test]
     fn test_root_path_matches_everything() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/".to_string(),
                 action: RouteAction::Status,
@@ -512,6 +536,7 @@ mod tests {
     #[test]
     fn test_empty_host_no_routes() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![],
             headers: HeaderRules::default(),
         };
@@ -525,6 +550,7 @@ mod tests {
     #[test]
     fn test_deep_nested_routes() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![
                 ResolvedRoute {
                     path: "/".to_string(),
@@ -594,6 +620,7 @@ mod tests {
     #[test]
     fn test_similar_prefixes() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![
                 ResolvedRoute {
                     path: "/app".to_string(),
@@ -658,6 +685,7 @@ mod tests {
     #[test]
     fn test_query_string_not_part_of_path() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/api".to_string(),
                 action: RouteAction::Status,
@@ -680,6 +708,7 @@ mod tests {
     #[test]
     fn test_special_characters_in_path() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/wiki".to_string(),
                 action: RouteAction::Status,
@@ -732,6 +761,7 @@ mod tests {
         };
 
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/".to_string(),
                 action: RouteAction::Status,
@@ -761,6 +791,7 @@ mod tests {
         };
 
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/".to_string(),
                 action: RouteAction::Proxy {
@@ -790,6 +821,7 @@ mod tests {
     #[test]
     fn test_redirect_action() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/old".to_string(),
                 action: RouteAction::Redirect {
@@ -820,6 +852,7 @@ mod tests {
     #[test]
     fn test_status_action() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/health".to_string(),
                 action: RouteAction::Status,
@@ -841,6 +874,7 @@ mod tests {
     #[test]
     fn test_static_files_action() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/static".to_string(),
                 action: RouteAction::StaticFiles {
@@ -879,6 +913,7 @@ mod tests {
     #[test]
     fn test_proxy_action() {
         let host = ResolvedHost {
+            listen: None,
             routes: vec![ResolvedRoute {
                 path: "/api".to_string(),
                 action: RouteAction::Proxy {
@@ -919,6 +954,7 @@ mod tests {
         hosts.insert(
             "example.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Status,
@@ -933,7 +969,7 @@ mod tests {
         );
 
         let router = Router::new(&hosts);
-        let result = router.route("example.com:80", "/");
+        let result = route(&router, "example.com:80", "/");
 
         assert!(result.is_some());
     }
@@ -944,6 +980,7 @@ mod tests {
         hosts.insert(
             "example.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Status,
@@ -960,7 +997,11 @@ mod tests {
         let router = Router::new(&hosts);
 
         // Should match when port is stripped from request host
-        let result = router.route("example.com:8080", "/");
+        let result = router.route(
+            SocketAddr::from(([0, 0, 0, 0], 80)),
+            "example.com:8080",
+            "/",
+        );
         assert!(result.is_some());
     }
 
@@ -970,6 +1011,7 @@ mod tests {
         hosts.insert(
             "example.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Status,
@@ -984,7 +1026,7 @@ mod tests {
         );
 
         let router = Router::new(&hosts);
-        let result = router.route("unknown.com:80", "/");
+        let result = route(&router, "unknown.com:80", "/");
 
         assert!(result.is_none());
     }
@@ -995,6 +1037,7 @@ mod tests {
         hosts.insert(
             "example.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Redirect {
@@ -1013,6 +1056,7 @@ mod tests {
         hosts.insert(
             "other.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Redirect {
@@ -1031,13 +1075,13 @@ mod tests {
 
         let router = Router::new(&hosts);
 
-        let result1 = router.route("example.com:80", "/").unwrap();
+        let result1 = route(&router, "example.com:80", "/").unwrap();
         match &result1.action {
             RouteAction::Redirect { url, .. } => assert!(url.contains("example.com")),
             _ => panic!("Expected redirect"),
         }
 
-        let result2 = router.route("other.com:80", "/").unwrap();
+        let result2 = route(&router, "other.com:80", "/").unwrap();
         match &result2.action {
             RouteAction::Redirect { url, .. } => assert!(url.contains("other.com")),
             _ => panic!("Expected redirect"),
@@ -1050,6 +1094,7 @@ mod tests {
         hosts.insert(
             "api.example.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Proxy {
@@ -1068,6 +1113,7 @@ mod tests {
         hosts.insert(
             "www.example.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Proxy {
@@ -1086,13 +1132,13 @@ mod tests {
 
         let router = Router::new(&hosts);
 
-        let api_result = router.route("api.example.com:80", "/v1/users").unwrap();
+        let api_result = route(&router, "api.example.com:80", "/v1/users").unwrap();
         match &api_result.action {
             RouteAction::Proxy { upstream, .. } => assert!(upstream.contains("api:3000")),
             _ => panic!("Expected proxy"),
         }
 
-        let www_result = router.route("www.example.com:80", "/index.html").unwrap();
+        let www_result = route(&router, "www.example.com:80", "/index.html").unwrap();
         match &www_result.action {
             RouteAction::Proxy { upstream, .. } => assert!(upstream.contains("web:8080")),
             _ => panic!("Expected proxy"),
@@ -1107,6 +1153,7 @@ mod tests {
     fn test_route_priority_order_preserved() {
         // Routes should be sorted by length, so longer paths match first
         let host = ResolvedHost {
+            listen: None,
             routes: vec![
                 // Insert in wrong order - shorter first
                 ResolvedRoute {
@@ -1155,6 +1202,7 @@ mod tests {
         hosts.insert(
             "abc123.onion:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Status,
@@ -1170,6 +1218,7 @@ mod tests {
         hosts.insert(
             "site.i2p:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Status,
@@ -1185,8 +1234,8 @@ mod tests {
 
         let router = Router::new(&hosts);
 
-        assert!(router.route("abc123.onion:80", "/").is_some());
-        assert!(router.route("site.i2p:80", "/").is_some());
+        assert!(route(&router, "abc123.onion:80", "/").is_some());
+        assert!(route(&router, "site.i2p:80", "/").is_some());
     }
 
     #[test]
@@ -1195,6 +1244,7 @@ mod tests {
         hosts.insert(
             "192.168.1.1:8080".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/".to_string(),
                     action: RouteAction::Status,
@@ -1209,7 +1259,7 @@ mod tests {
         );
 
         let router = Router::new(&hosts);
-        assert!(router.route("192.168.1.1:8080", "/").is_some());
+        assert!(route(&router, "192.168.1.1:8080", "/").is_some());
     }
 
     // =====================================================================
@@ -1238,6 +1288,7 @@ mod tests {
         hosts.insert(
             "example.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![
                     ResolvedRoute {
                         path: "/.well-known".to_string(),
@@ -1274,6 +1325,7 @@ mod tests {
         hosts.insert(
             "example.com:443".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![
                     ResolvedRoute {
                         path: "/".to_string(),
@@ -1319,38 +1371,34 @@ mod tests {
         let router = Router::new(&hosts);
 
         // HTTP requests to :80 should only see paths defined on :80
-        assert!(
-            router
-                .route("example.com:80", "/.well-known/acme")
-                .is_some()
-        );
-        assert!(router.route("example.com:80", "/public").is_some());
-        assert!(router.route("example.com:80", "/public/page").is_some());
+        assert!(route(&router, "example.com:80", "/.well-known/acme").is_some());
+        assert!(route(&router, "example.com:80", "/public").is_some());
+        assert!(route(&router, "example.com:80", "/public/page").is_some());
 
         // CRITICAL: These paths exist ONLY on :443 and should NOT be accessible via :80
         // Before fix: These would fallback to :443 config and expose sensitive endpoints
         assert!(
-            router.route("example.com:80", "/secret-admin").is_none(),
+            route(&router, "example.com:80", "/secret-admin").is_none(),
             "SECURITY: /secret-admin should NOT be accessible via HTTP port 80"
         );
         assert!(
-            router.route("example.com:80", "/log-ingest").is_none(),
+            route(&router, "example.com:80", "/log-ingest").is_none(),
             "SECURITY: /log-ingest should NOT be accessible via HTTP port 80"
         );
         assert!(
-            router.route("example.com:80", "/").is_none(),
+            route(&router, "example.com:80", "/").is_none(),
             "SECURITY: / from :443 should NOT be accessible via HTTP port 80"
         );
 
         // HTTPS requests to :443 should see all paths
-        assert!(router.route("example.com:443", "/").is_some());
-        assert!(router.route("example.com:443", "/secret-admin").is_some());
-        assert!(router.route("example.com:443", "/log-ingest").is_some());
+        assert!(route(&router, "example.com:443", "/").is_some());
+        assert!(route(&router, "example.com:443", "/secret-admin").is_some());
+        assert!(route(&router, "example.com:443", "/log-ingest").is_some());
 
         // HTTP/2 over TLS may omit the port - hostname-only should work for :443
         // when there's no :443 entry but there is a hostname entry
-        assert!(router.route("example.com", "/").is_some());
-        assert!(router.route("example.com", "/secret-admin").is_some());
+        assert!(route(&router, "example.com", "/").is_some());
+        assert!(route(&router, "example.com", "/secret-admin").is_some());
     }
 
     #[test]
@@ -1364,6 +1412,7 @@ mod tests {
         hosts.insert(
             "limited.com:80".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![ResolvedRoute {
                     path: "/public".to_string(),
                     action: RouteAction::Status,
@@ -1381,6 +1430,7 @@ mod tests {
         hosts.insert(
             "limited.com:443".to_string(),
             Arc::new(ResolvedHost {
+                listen: None,
                 routes: vec![
                     ResolvedRoute {
                         path: "/".to_string(),
@@ -1408,18 +1458,18 @@ mod tests {
         let router = Router::new(&hosts);
 
         // :80 only has /public - request for /private should return None
-        assert!(router.route("limited.com:80", "/public").is_some());
+        assert!(route(&router, "limited.com:80", "/public").is_some());
         assert!(
-            router.route("limited.com:80", "/private").is_none(),
+            route(&router, "limited.com:80", "/private").is_none(),
             "Should NOT fallback to :443 config when :80 exists"
         );
         assert!(
-            router.route("limited.com:80", "/").is_none(),
+            route(&router, "limited.com:80", "/").is_none(),
             "Should NOT fallback to :443 config's / route"
         );
 
         // :443 has both
-        assert!(router.route("limited.com:443", "/").is_some());
-        assert!(router.route("limited.com:443", "/private").is_some());
+        assert!(route(&router, "limited.com:443", "/").is_some());
+        assert!(route(&router, "limited.com:443", "/private").is_some());
     }
 }

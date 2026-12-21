@@ -9,6 +9,7 @@ pub mod menu;
 pub mod middleware;
 pub mod pool;
 pub mod proxy;
+pub mod request_path;
 pub mod routing;
 pub mod server;
 pub mod systemd;
