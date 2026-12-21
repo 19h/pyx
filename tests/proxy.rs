@@ -289,3 +289,23 @@ fn html_the_minifier_cannot_handle_is_passed_through() {
     let (_p, port) = start(&url(&b), ", minify: {html: true}", "");
     assert_eq!(get(port, "/").body, page);
 }
+
+#[test]
+fn https_upstreams_must_have_a_trusted_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, k, _) = cert(dir.path(), "u", &["localhost"]);
+    let upstream = free_port();
+    let _upstream = Pyx::start(
+        &format!(
+            "hosts:\n  \"localhost:{upstream}\":\n    listen: {{host: 127.0.0.1, port: {upstream}, ssl: \
+             {{certificate-file: {}, key-file: {}}}}}\n    paths: {{\"/\": {{status: ON}}}}\n",
+            c.display(),
+            k.display()
+        ),
+        &[upstream],
+    );
+    let (pyx, port) = start(&format!("https://localhost:{upstream}"), "", "");
+    let reply = get(port, "/");
+    assert_eq!((reply.status, reply.text().contains("ertificate")), (502, false), "{}", reply.text());
+    assert!(pyx.logs().to_lowercase().contains("certificate"), "reason must be logged");
+}
