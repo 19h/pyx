@@ -565,12 +565,7 @@ impl Server {
                         apply_expires(&mut response, route.expires);
                         Ok(response)
                     }
-                    Err(e) => {
-                        let status = e.status_code();
-                        let msg = e.to_string();
-                        Ok(error_response(status, &msg)
-                            .map(|body| body.map_err(|e| match e {}).boxed()))
-                    }
+                    Err(e) => Ok(e.response()),
                 }
             }
 

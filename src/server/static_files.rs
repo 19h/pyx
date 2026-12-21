@@ -6,17 +6,19 @@
 //! - Gzip pre-compressed file serving (file.gz)
 //! - Proper MIME type detection
 //! - Range request support
-//! - Conditional requests (If-Modified-Since, ETag)
+//! - Conditional requests (If-None-Match, If-Modified-Since, If-Range)
 
-use crate::request_path::strip_route;
-use bytes::Bytes;
+use crate::request_path::{decode, strip_route};
+use crate::{Body, BoxError, full_body};
 use futures_util::StreamExt;
-use http::{header, Method, Request, Response, StatusCode};
-use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
+use std::ffi::OsString;
+use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
-use tokio::fs::File;
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 /// Configuration for static file serving
@@ -34,313 +36,375 @@ pub struct StaticFileConfig {
     pub prefix: String,
 }
 
-/// Serve a static file request  
+/// What a request path refers to on disk
+enum Found {
+    File(OpenFile),
+    Listing(Vec<DirEntry>),
+    /// A directory requested without a final slash, which would break relative links
+    NeedsSlash,
+}
+
+struct OpenFile {
+    file: fs::File,
+    metadata: Metadata,
+    content_type: String,
+    /// The file is the precompressed variant
+    gzipped: bool,
+    /// The response depends on Accept-Encoding
+    has_gzip_variant: bool,
+}
+
+/// Serve a static file request
 pub async fn serve_static<B>(
     request: &Request<B>,
     config: &StaticFileConfig,
-) -> Result<Response<BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>>, StaticFileError> {
+) -> Result<Response<Body>, StaticFileError> {
     // Only allow GET and HEAD
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return Err(StaticFileError::MethodNotAllowed);
     }
 
-    // Get request path and strip the matched route prefix
     let full_path = request.uri().path();
-    let request_path = strip_route(full_path, &config.prefix);
-    let file_path = resolve_path(&config.root, request_path)?;
+    let wants_gzip = accepts_gzip(request.headers());
+    let found = {
+        let config = config.clone();
+        let path = full_path.to_string();
+        // File system calls can block for a long time
+        tokio::task::spawn_blocking(move || locate(&config, &path, wants_gzip))
+            .await
+            .map_err(|e| StaticFileError::IoError(e.to_string()))??
+    };
 
-    // Check if path is a directory
-    let metadata = tokio::fs::metadata(&file_path)
-        .await
-        .map_err(|_| StaticFileError::NotFound)?;
-
-    // Handle directory - try index files first, then optionally show listing
-    if metadata.is_dir() {
-        if let Some(index_path) = find_index_file(&file_path, &config.index).await {
-            return serve_file(request, &index_path, config).await;
+    match found {
+        Found::File(file) => serve_file(request, file).await,
+        Found::Listing(entries) => Ok(directory_listing(request, entries)),
+        Found::NeedsSlash => {
+            // Re-encoded, so that "//host" or "/\\host" cannot point to another site
+            let mut location = encode_absolute_path(&decode_path_segments(full_path), true);
+            if let Some(query) = request.uri().query() {
+                location.push('?');
+                location.push_str(query);
+            }
+            Ok(Response::builder()
+                .status(StatusCode::MOVED_PERMANENTLY)
+                .header(header::LOCATION, location)
+                .body(full_body(""))
+                .unwrap())
         }
-        // No index file found - generate directory listing if enabled
-        if config.dirlisting {
-            // Use full_path for links so they're absolute from server root
-            return generate_directory_listing(request, &file_path, full_path).await;
-        }
-        return Err(StaticFileError::NotFound);
     }
-
-    serve_file(request, &file_path, config).await
 }
 
-/// Serve a specific file
+/// Resolve a request path and open what it refers to. Blocking.
+fn locate(
+    config: &StaticFileConfig,
+    full_path: &str,
+    wants_gzip: bool,
+) -> Result<Found, StaticFileError> {
+    let path = resolve_path(&config.root, strip_route(full_path, &config.prefix))?;
+    let root = canonical_root(&config.root)?;
+    // Also covers names that are too long and symlink loops
+    let metadata = fs::metadata(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => StaticFileError::Forbidden,
+        _ => StaticFileError::NotFound,
+    })?;
+
+    if !metadata.is_dir() {
+        if full_path.ends_with('/') {
+            return Err(StaticFileError::NotFound);
+        }
+        return open_file(&root, &path, config.send_gzip, wants_gzip).map(Found::File);
+    }
+    if !full_path.ends_with('/') {
+        return Ok(Found::NeedsSlash);
+    }
+    if let Some(index) = find_index_file(&root, &path, &config.index) {
+        return open_file(&root, &index, config.send_gzip, wants_gzip).map(Found::File);
+    }
+    if config.dirlisting {
+        return Ok(Found::Listing(read_directory(&root, &path)?));
+    }
+    Err(StaticFileError::NotFound)
+}
+
+fn canonical_root(root: &Path) -> Result<PathBuf, StaticFileError> {
+    fs::canonicalize(root)
+        .map_err(|_| StaticFileError::IoError("Cannot access root directory".to_string()))
+}
+
+/// Follow symlinks; None unless the result is a regular file inside `root`.
+fn regular_file_in(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = fs::canonicalize(path).ok()?;
+    // Opening a pipe or device could block forever
+    (path.starts_with(root) && fs::metadata(&path).ok()?.is_file()).then_some(path)
+}
+
+fn open_file(
+    root: &Path,
+    path: &Path,
+    send_gzip: bool,
+    wants_gzip: bool,
+) -> Result<OpenFile, StaticFileError> {
+    let plain = regular_file_in(root, path).ok_or(StaticFileError::NotFound)?;
+    let gzip = send_gzip
+        .then(|| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".gz");
+            regular_file_in(root, Path::new(&name))
+        })
+        .flatten();
+    let has_gzip_variant = gzip.is_some();
+    let chosen = gzip.filter(|_| wants_gzip);
+
+    let file = fs::File::open(chosen.as_ref().unwrap_or(&plain))?;
+    Ok(OpenFile {
+        metadata: file.metadata()?,
+        file,
+        // By the requested name, not the compressed one
+        content_type: mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string(),
+        gzipped: chosen.is_some(),
+        has_gzip_variant,
+    })
+}
+
+/// Whether Accept-Encoding allows gzip
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut any = None;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        for item in value.to_str().unwrap_or("").split(',') {
+            let mut parts = item.split(';').map(str::trim);
+            let coding = parts.next().unwrap_or("");
+            let quality = parts
+                .find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")))
+                .map_or(1.0, |q| q.trim().parse().unwrap_or(0.0));
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                return quality > 0.0;
+            }
+            if coding == "*" {
+                any = Some(quality > 0.0);
+            }
+        }
+    }
+    any.unwrap_or(false)
+}
+
+/// Whether the client's copy is current (RFC 9110 section 13.2.2)
+fn not_modified(headers: &HeaderMap, etag: &str, modified: Option<SystemTime>) -> bool {
+    if headers.contains_key(header::IF_NONE_MATCH) {
+        // If-Modified-Since is ignored when this header is present
+        return headers
+            .get_all(header::IF_NONE_MATCH)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag);
+    }
+    let since = http_date(headers, header::IF_MODIFIED_SINCE);
+    matches!((modified, since), (Some(modified), Some(since)) if modified <= since)
+}
+
+fn http_date(headers: &HeaderMap, name: header::HeaderName) -> Option<SystemTime> {
+    httpdate::parse_http_date(headers.get(name)?.to_str().ok()?).ok()
+}
+
+/// Whether a Range header applies: If-Range must name exactly this version.
+fn range_applies(headers: &HeaderMap, etag: &str, modified: Option<SystemTime>) -> bool {
+    match headers.get(header::IF_RANGE) {
+        None => true,
+        Some(value) if value.as_bytes() == etag.as_bytes() => true,
+        Some(_) => modified.is_some() && http_date(headers, header::IF_RANGE) == modified,
+    }
+}
+
+/// Serve an opened file
 async fn serve_file<B>(
     request: &Request<B>,
-    file_path: &Path,
-    config: &StaticFileConfig,
-) -> Result<Response<BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>>, StaticFileError> {
-    let file_path = file_path.to_path_buf();
-
-    // Check for gzip version if client accepts it
-    let accepts_gzip = request
-        .headers()
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("gzip"))
-        .unwrap_or(false);
-
-    let (final_path, is_gzipped) = if config.send_gzip && accepts_gzip {
-        let gzip_path = PathBuf::from(format!("{}.gz", file_path.display()));
-        if tokio::fs::metadata(&gzip_path).await.is_ok() {
-            (gzip_path, true)
-        } else {
-            (file_path, false)
-        }
-    } else {
-        (file_path, false)
-    };
-
-    // Get file metadata
-    let metadata = tokio::fs::metadata(&final_path)
-        .await
-        .map_err(|_| StaticFileError::NotFound)?;
-
-    // Check if file is readable
-    if !metadata.is_file() {
-        return Err(StaticFileError::NotFound);
-    }
-
-    // Check conditional request headers
-    let modified = metadata
+    found: OpenFile,
+) -> Result<Response<Body>, StaticFileError> {
+    let size = found.metadata.len();
+    let since_epoch = found
+        .metadata
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+    // HTTP dates have whole seconds
+    let modified =
+        since_epoch.map(|t| SystemTime::UNIX_EPOCH + Duration::from_secs(t.as_secs()));
+    let etag = format!(
+        "\"{:x}-{:x}{}\"",
+        since_epoch.unwrap_or_default().as_nanos(),
+        size,
+        if found.gzipped { "-gz" } else { "" }
+    );
 
-    let etag = modified.map(|m| format!("\"{}{}\"", m, metadata.len()));
-
-    // Check If-None-Match
-    if let Some(inm) = request.headers().get(header::IF_NONE_MATCH) {
-        if let (Some(etag_value), Ok(inm_str)) = (&etag, inm.to_str()) {
-            if inm_str == etag_value || inm_str == "*" {
-                return Ok(Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
-                    .unwrap());
-            }
-        }
+    let mut response = Response::new(full_body(""));
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, value);
+    }
+    if let Some(value) =
+        modified.and_then(|t| HeaderValue::from_str(&httpdate::fmt_http_date(t)).ok())
+    {
+        headers.insert(header::LAST_MODIFIED, value);
+    }
+    if found.has_gzip_variant {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
 
-    // Check If-Modified-Since
-    if let Some(ims) = request.headers().get(header::IF_MODIFIED_SINCE) {
-        if let (Some(file_modified), Ok(ims_str)) = (modified, ims.to_str()) {
-            // Parse HTTP date (simplified check)
-            if ims_str.contains(&file_modified.to_string()) {
-                return Ok(Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
-                    .unwrap());
-            }
-        }
+    if not_modified(request.headers(), &etag, modified) {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        return Ok(response);
     }
 
-    // Determine content type from original path (not gzipped)
-    let content_type = mime_guess::from_path(&final_path.to_string_lossy().replace(".gz", ""))
-        .first_or_octet_stream()
-        .to_string();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(&found.content_type) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if found.gzipped {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
 
-    let file_size = metadata.len();
-
-    // Parse Range header for partial content support (RFC 9110)
-    let range = request.headers().get(header::RANGE)
+    // Ranges are only defined for GET
+    let range = request
+        .headers()
+        .get(header::RANGE)
+        .filter(|_| request.method() == Method::GET)
+        .filter(|_| range_applies(request.headers(), &etag, modified))
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_range(s, file_size));
+        .map_or(Ok(None), |v| parse_range(v, size));
 
-    // Create streaming body (no size limit needed - streaming prevents OOM)
-    let (body, status, content_length, content_range) = if request.method() == Method::HEAD {
-        // HEAD requests have empty body
-        (
-            Full::new(Bytes::new()).map_err(|e| match e {}).boxed(),
-            if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK },
-            if let Some((start, end)) = range { end - start + 1 } else { file_size },
-            range.map(|(start, end)| format!("bytes {}-{}/{}", start, end, file_size)),
-        )
-    } else if let Some((start, end)) = range {
-        // Range request - return 206 Partial Content
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        
-        let mut file = File::open(&final_path)
-            .await
-            .map_err(|e| StaticFileError::IoError(e.to_string()))?;
-        
-        // Seek to start position
-        file.seek(std::io::SeekFrom::Start(start))
-            .await
-            .map_err(|e| StaticFileError::IoError(e.to_string()))?;
-        
-        // Take only the requested range
-        let range_length = end - start + 1;
-        let limited_file = file.take(range_length);
-        let reader_stream = ReaderStream::new(limited_file);
-        
-        let frame_stream = reader_stream.map(|result| {
-            result
-                .map(|bytes| Frame::data(bytes))
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-        });
-        
-        (
-            BodyExt::boxed(StreamBody::new(frame_stream)),
-            StatusCode::PARTIAL_CONTENT,
-            range_length,
-            Some(format!("bytes {}-{}/{}", start, end, file_size)),
-        )
-    } else {
-        // Full file - stream file contents in chunks
-        let file = File::open(&final_path)
-            .await
-            .map_err(|e| StaticFileError::IoError(e.to_string()))?;
-
-        // Use ReaderStream to stream file in chunks (default 8KB chunks)
-        let reader_stream = ReaderStream::new(file);
-        
-        // Convert to Frame stream for http_body_util
-        let frame_stream = reader_stream.map(|result| {
-            result
-                .map(|bytes| Frame::data(bytes))
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-        });
-        
-        (
-            BodyExt::boxed(StreamBody::new(frame_stream)),
-            StatusCode::OK,
-            file_size,
-            None,
-        )
-    };
-
-    // Build response
-    let mut response = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, content_length.to_string());
-
-    if is_gzipped {
-        response = response.header(header::CONTENT_ENCODING, "gzip");
-    }
-
-    if let Some(ref etag_value) = etag {
-        response = response.header(header::ETAG, etag_value.as_str());
-    }
-
-    if let Some(modified_secs) = modified {
-        // Format as HTTP date
-        let modified_time = chrono::DateTime::from_timestamp(modified_secs as i64, 0)
-            .map(|dt| dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string());
-
-        if let Some(date_str) = modified_time {
-            response = response.header(header::LAST_MODIFIED, date_str);
+    let (start, length) = match range {
+        Ok(None) => (0, size),
+        Ok(Some((start, end))) => {
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let value = HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, size));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_RANGE, value.expect("only digits"));
+            (start, end - start + 1)
         }
+        Err(Unsatisfiable) => {
+            let value = HeaderValue::from_str(&format!("bytes */{}", size));
+            return Ok(Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, value.expect("only digits"))
+                .body(full_body(""))
+                .unwrap());
+        }
+    };
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+
+    if request.method() != Method::HEAD {
+        let mut file = tokio::fs::File::from_std(found.file);
+        if start > 0 {
+            file.seek(std::io::SeekFrom::Start(start)).await?;
+        }
+        // The limit also keeps to Content-Length if the file grows meanwhile
+        let chunks = ReaderStream::with_capacity(file.take(length), 64 * 1024)
+            .map(|chunk| chunk.map(Frame::data).map_err(BoxError::from));
+        *response.body_mut() = BodyExt::boxed(StreamBody::new(chunks));
     }
-
-    response = response.header(header::ACCEPT_RANGES, "bytes");
-
-    // Add Content-Range header for partial content responses
-    if let Some(range_value) = content_range {
-        response = response.header(header::CONTENT_RANGE, range_value);
-    }
-
-    Ok(response.body(body).unwrap())
+    Ok(response)
 }
 
+/// A valid range that lies outside the file
+#[derive(Debug, PartialEq, Eq)]
+struct Unsatisfiable;
+
 /// Parse HTTP Range header (RFC 9110 Section 14.1.2)
-/// Only supports simple byte ranges: "bytes=start-end"
-/// Returns (start, end) inclusive, or None if invalid/unsatisfiable
-fn parse_range(range_header: &str, file_size: u64) -> Option<(u64, u64)> {
-    // Must start with "bytes="
-    let range_spec = range_header.strip_prefix("bytes=")?;
-    
-    // Only support single range (not multipart ranges)
-    if range_spec.contains(',') {
-        return None;
-    }
-    
-    // Parse "start-end" or "start-" or "-suffix"
-    let parts: Vec<&str> = range_spec.split('-').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    
-    let (start_str, end_str) = (parts[0].trim(), parts[1].trim());
-    
-    let (start, end) = if start_str.is_empty() {
-        // Suffix range: "-500" means last 500 bytes
-        let suffix: u64 = end_str.parse().ok()?;
-        if suffix == 0 || suffix > file_size {
-            return None;
-        }
-        (file_size - suffix, file_size - 1)
-    } else if end_str.is_empty() {
-        // Open-ended range: "500-" means from byte 500 to end
-        let start: u64 = start_str.parse().ok()?;
-        if start >= file_size {
-            return None; // Range not satisfiable
-        }
-        (start, file_size - 1)
-    } else {
-        // Full range: "0-999"
-        let start: u64 = start_str.parse().ok()?;
-        let end: u64 = end_str.parse().ok()?;
-        
-        if start > end || start >= file_size {
-            return None; // Invalid or not satisfiable
-        }
-        
-        // Clamp end to file size
-        (start, end.min(file_size - 1))
+/// Returns inclusive (start, end), or None to serve the whole file: the header is malformed
+/// or asks for several ranges, which are not supported.
+fn parse_range(range_header: &str, file_size: u64) -> Result<Option<(u64, u64)>, Unsatisfiable> {
+    let Some((first, last)) = range_header
+        .strip_prefix("bytes=")
+        .and_then(|spec| spec.split_once('-'))
+        .map(|(first, last)| (first.trim(), last.trim()))
+    else {
+        return Ok(None);
     };
-    
-    Some((start, end))
+    // Unlike str::parse, does not accept a sign
+    let number = |s: &str| -> Option<u64> {
+        s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok())?
+    };
+
+    let (start, end) = match (first.is_empty(), last.is_empty()) {
+        (true, true) => return Ok(None),
+        // Suffix range: "-500" means the last 500 bytes, or the whole file if it is shorter
+        (true, false) => match number(last) {
+            Some(0) => return Err(Unsatisfiable),
+            Some(suffix) => (file_size.saturating_sub(suffix), u64::MAX),
+            None => return Ok(None),
+        },
+        // Open-ended range: "500-" means from byte 500 to end
+        (false, true) => match number(first) {
+            Some(start) => (start, u64::MAX),
+            None => return Ok(None),
+        },
+        (false, false) => match (number(first), number(last)) {
+            (Some(start), Some(end)) if start <= end => (start, end),
+            _ => return Ok(None),
+        },
+    };
+    if start >= file_size {
+        return Err(Unsatisfiable);
+    }
+    Ok(Some((start, end.min(file_size - 1))))
 }
 
 /// Directory entry for listing
 struct DirEntry {
-    name: String,
+    name: OsString,
     is_dir: bool,
     size: u64,
     modified: Option<u64>,
 }
 
-/// Generate a beautiful directory listing page
-async fn generate_directory_listing<B>(
-    request: &Request<B>,
-    dir_path: &Path,
-    request_path: &str,
-) -> Result<Response<BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>>, StaticFileError> {
+/// Whether a name is hidden: not listed and not served
+fn is_hidden(name: &[u8]) -> bool {
+    name.starts_with(b".") && name != b".well-known"
+}
+
+/// Read the entries that can be opened through this server. Blocking.
+fn read_directory(root: &Path, dir: &Path) -> Result<Vec<DirEntry>, StaticFileError> {
     let mut entries = Vec::new();
-
-    let mut read_dir = tokio::fs::read_dir(dir_path)
-        .await
-        .map_err(|e| StaticFileError::IoError(e.to_string()))?;
-
-    while let Some(entry) = read_dir.next_entry().await.map_err(|e| StaticFileError::IoError(e.to_string()))? {
-        let metadata = entry.metadata().await.ok();
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        // Skip hidden files
-        if name.starts_with('.') {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
             continue;
         }
-
-        let (is_dir, size, modified) = if let Some(meta) = metadata {
-            let modified = meta.modified().ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs());
-            (meta.is_dir(), meta.len(), modified)
-        } else {
-            (false, 0, None)
+        let path = entry.path();
+        let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
+        if is_link && !fs::canonicalize(&path).is_ok_and(|p| p.starts_with(root)) {
+            continue; // Broken, or leaves the root
+        }
+        // Follows links; fails if the entry has just been deleted
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
         };
-
-        entries.push(DirEntry { name, is_dir, size, modified });
+        if !metadata.is_dir() && !metadata.is_file() {
+            continue;
+        }
+        entries.push(DirEntry {
+            name,
+            is_dir: metadata.is_dir(),
+            size: metadata.len(),
+            modified: metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+        });
     }
+    Ok(entries)
+}
 
+/// Generate a beautiful directory listing page
+fn directory_listing<B>(request: &Request<B>, mut entries: Vec<DirEntry>) -> Response<Body> {
     // Get sort parameter from query string
     let query = request.uri().query().unwrap_or("");
     let (sort_by, sort_dir) = parse_sort_params(query);
@@ -352,7 +416,10 @@ async fn generate_directory_listing<B>(
             (false, true) => std::cmp::Ordering::Greater,
             _ => {
                 let cmp = match sort_by {
-                    SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    SortBy::Name => {
+                        let key = |e: &DirEntry| e.name.to_string_lossy().to_lowercase();
+                        key(a).cmp(&key(b))
+                    }
                     SortBy::Size => a.size.cmp(&b.size),
                     SortBy::Modified => a.modified.cmp(&b.modified),
                 };
@@ -361,20 +428,21 @@ async fn generate_directory_listing<B>(
         }
     });
 
-    let html = render_directory_html(request_path, &entries, sort_by, sort_dir);
-
+    let html = render_directory_html(request.uri().path(), &entries, sort_by, sort_dir);
+    let length = html.len();
     let body = if request.method() == Method::HEAD {
-        Full::new(Bytes::new()).map_err(|e| match e {}).boxed()
+        full_body("")
     } else {
-        Full::new(Bytes::from(html)).map_err(|e| match e {}).boxed()
+        full_body(html)
     };
 
-    Ok(Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_LENGTH, length)
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
-        .unwrap())
+        .unwrap()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -423,8 +491,19 @@ fn format_size(bytes: u64) -> String {
 }
 
 fn format_time(secs: u64) -> String {
-    chrono::DateTime::from_timestamp(secs as i64, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+    i64::try_from(secs)
+        .ok()
+        .and_then(|secs| time::OffsetDateTime::from_unix_timestamp(secs).ok())
+        .map(|t| {
+            format!(
+                "{}-{:02}-{:02} {:02}:{:02}",
+                t.year(),
+                u8::from(t.month()),
+                t.day(),
+                t.hour(),
+                t.minute()
+            )
+        })
         .unwrap_or_else(|| "-".to_string())
 }
 
@@ -447,11 +526,11 @@ fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort
     let path_display = html_escape(&if segments.is_empty() {
         "/".to_string()
     } else {
-        format!("/{}", segments.join("/"))
+        format!("/{}", String::from_utf8_lossy(&segments.join(&b'/')))
     });
 
     let parent_link = if !segments.is_empty() {
-        let parent_href = encode_absolute_path(&segments[..segments.len() - 1], false);
+        let parent_href = encode_absolute_path(&segments[..segments.len() - 1], true);
         format!(r#"<a href="{}" class="entry parent"><span class="icon">⬆</span><span class="name">..</span><span class="size"></span><span class="modified"></span></a>"#,
             html_escape(&parent_href))
     } else {
@@ -461,9 +540,10 @@ fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort
     // Build entry rows
     let mut rows = String::new();
     for entry in entries {
-        let icon = if entry.is_dir { "📁" } else { get_file_icon(&entry.name) };
+        let name = entry.name.to_string_lossy();
+        let icon = if entry.is_dir { "📁" } else { get_file_icon(&name) };
         let mut child_segments = segments.clone();
-        child_segments.push(entry.name.clone());
+        child_segments.push(entry.name.as_encoded_bytes().to_vec());
         // Percent-encode every segment (RFC 3986), then HTML-escape the href
         // for the attribute context. The visible name is only HTML-escaped.
         let href = html_escape(&encode_absolute_path(&child_segments, entry.is_dir));
@@ -473,7 +553,7 @@ fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort
 
         rows.push_str(&format!(
             r#"<a href="{}" class="{}"><span class="icon">{}</span><span class="name">{}</span><span class="size">{}</span><span class="modified">{}</span></a>"#,
-            href, class, icon, html_escape(&entry.name), size, modified
+            href, class, icon, html_escape(&name), size, modified
         ));
     }
 
@@ -587,39 +667,43 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
     // percent-encoded slash ("%2F") is a literal character within a segment, not a
     // separator. Decoding per-segment (rather than decoding the whole path and
     // then splitting) preserves that distinction the way a compliant server does.
-    let mut segments: Vec<String> = Vec::new();
+    let mut segments: Vec<Vec<u8>> = Vec::new();
 
     for raw_segment in request_path.split('/') {
-        let segment = urlencoding_decode(raw_segment)?;
+        let segment = decode(raw_segment);
 
-        match segment.as_str() {
+        match segment.as_slice() {
             // Empty (a collapsed "//") or "." current-directory segment: drop it.
-            "" | "." => continue,
+            b"" | b"." => continue,
             // Dot-segment removal (RFC 3986 §5.2.4): a ".." pops the previous
             // segment. If there is nothing to pop, the path would escape the root
             // — that, and only that, is forbidden. Internal traversal that stays
             // within the root (e.g. "/a/b/../c") normalizes to "/a/c" and is served.
-            ".." => {
+            b".." => {
                 if segments.pop().is_none() {
                     return Err(StaticFileError::Forbidden);
                 }
             }
             _ => {
                 // Reject null bytes (would truncate the path at the OS layer).
-                if segment.contains('\0') {
+                if segment.contains(&0) {
                     return Err(StaticFileError::Forbidden);
                 }
                 // A decoded `/` is never a single filename component; it can only
                 // arrive as `%2F` and would span directory boundaries.
-                if segment.contains('/') {
+                if segment.contains(&b'/') {
                     return Err(StaticFileError::Forbidden);
                 }
                 // Backslash is a path separator on Windows, but a legal filename
                 // byte on Unix. Rejecting `%5C` on Linux made files like `foo\bar`
                 // show up in the listing and then 403 on click.
                 #[cfg(windows)]
-                if segment.contains('\\') {
+                if segment.contains(&b'\\') {
                     return Err(StaticFileError::Forbidden);
+                }
+                // Same answer as for a missing file, to not reveal that it exists
+                if is_hidden(&segment) {
+                    return Err(StaticFileError::NotFound);
                 }
                 segments.push(segment);
             }
@@ -628,13 +712,15 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
 
     // Build path from the sanitized segments.
     let mut path = root.to_path_buf();
-    for segment in &segments {
-        path.push(segment);
+    for segment in segments {
+        #[cfg(unix)]
+        path.push(<OsString as std::os::unix::ffi::OsStringExt>::from_vec(segment));
+        #[cfg(not(unix))]
+        path.push(String::from_utf8(segment).map_err(|_| StaticFileError::NotFound)?);
     }
 
     // Canonicalize the root to get absolute path and resolve symlinks
-    let canonical_root = std::fs::canonicalize(root)
-        .map_err(|_| StaticFileError::IoError("Cannot access root directory".to_string()))?;
+    let canonical_root = canonical_root(root)?;
 
     // Try to canonicalize the requested path (resolves symlinks)
     // If the file doesn't exist yet, that's okay - we'll catch it later
@@ -661,52 +747,13 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
     }
 }
 
-/// URL decoding with proper UTF-8 support
-///
-/// Decodes percent-escapes only. Note that `+` is intentionally NOT decoded to a
-/// space here: in a URL *path* `+` is a literal plus sign. The `+`-as-space rule
-/// applies solely to `application/x-www-form-urlencoded` data (i.e. query strings),
-/// never to path segments. Treating `+` as space made files whose names contain a
-/// literal `+` (e.g. `notes+draft.txt`) unreachable.
-fn urlencoding_decode(input: &str) -> Result<String, StaticFileError> {
-    let mut bytes = Vec::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() == 2 {
-                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                    bytes.push(byte);
-                    continue;
-                }
-            }
-            // Invalid escape, keep as-is
-            bytes.push(b'%');
-            bytes.extend(hex.as_bytes());
-        } else {
-            // For ASCII chars, just push the byte
-            // For non-ASCII chars (already UTF-8), push all bytes
-            let mut buf = [0u8; 4];
-            let encoded = c.encode_utf8(&mut buf);
-            bytes.extend(encoded.as_bytes());
-        }
-    }
-
-    // Use strict UTF-8 validation instead of lossy conversion
-    String::from_utf8(bytes).map_err(|_| StaticFileError::Forbidden)
-}
-
 /// Decode each `/`-separated segment of a request path.
 ///
 /// The URI path may mix encodings (`Peter's%20things` vs `Peter%27s%20things`)
 /// because `'` and `+` are allowed unencoded in RFC 3986 paths. Decoding per
 /// segment yields the filesystem names we then re-encode for hrefs.
-fn decode_path_segments(path: &str) -> Vec<String> {
-    path.split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| urlencoding_decode(s).unwrap_or_else(|_| s.to_string()))
-        .collect()
+fn decode_path_segments(path: &str) -> Vec<Vec<u8>> {
+    path.split('/').filter(|s| !s.is_empty()).map(decode).collect()
 }
 
 /// Build an absolute URL path from decoded path/filename segments.
@@ -714,7 +761,7 @@ fn decode_path_segments(path: &str) -> Vec<String> {
 /// Every segment is percent-encoded so the result never contains raw spaces,
 /// apostrophes, `+`, `&`, `#`, or `?`. Callers must not pass already-encoded
 /// segments (decode first) or `%` itself will be double-encoded.
-fn encode_absolute_path(segments: &[String], trailing_slash: bool) -> String {
+fn encode_absolute_path<S: AsRef<[u8]>>(segments: &[S], trailing_slash: bool) -> String {
     if segments.is_empty() {
         return "/".to_string();
     }
@@ -736,10 +783,11 @@ fn encode_absolute_path(segments: &[String], trailing_slash: bool) -> String {
 /// Encodes every byte except the "unreserved" set (ALPHA / DIGIT / `-` `.` `_` `~`).
 /// This is what a compliant directory index does so that filenames containing
 /// spaces, `?`, `#`, `+`, `&`, or non-ASCII bytes produce working links.
-fn percent_encode_segment(s: &str) -> String {
+fn percent_encode_segment(s: impl AsRef<[u8]>) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let s = s.as_ref();
     let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
+    for &b in s {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 out.push(b as char);
@@ -755,14 +803,11 @@ fn percent_encode_segment(s: &str) -> String {
 }
 
 /// Find an index file in a directory
-async fn find_index_file(dir: &Path, index_files: &[String]) -> Option<PathBuf> {
-    for index in index_files {
-        let path = dir.join(index);
-        if tokio::fs::metadata(&path).await.is_ok() {
-            return Some(path);
-        }
-    }
-    None
+fn find_index_file(root: &Path, dir: &Path, index_files: &[String]) -> Option<PathBuf> {
+    index_files
+        .iter()
+        .map(|index| dir.join(index))
+        .find(|path| regular_file_in(root, path).is_some())
 }
 
 /// Static file errors
@@ -790,11 +835,62 @@ impl StaticFileError {
             StaticFileError::IoError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
+
+    /// Response for the client. Details of I/O errors only go to the log.
+    pub fn response(&self) -> Response<Body> {
+        let message = match self {
+            StaticFileError::IoError(e) => {
+                tracing::warn!("Static file error: {}", e);
+                "Internal Server Error".to_string()
+            }
+            other => other.to_string(),
+        };
+        let mut response =
+            crate::middleware::error_response(self.status_code(), &message)
+                .map(|body| body.map_err(|e| match e {}).boxed());
+        if matches!(self, StaticFileError::MethodNotAllowed) {
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        }
+        response
+    }
+}
+
+impl From<std::io::Error> for StaticFileError {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::Forbidden,
+            _ => Self::IoError(e.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use http_body_util::Full;
+
+    fn urlencoding_decode(s: &str) -> Result<String, std::string::FromUtf8Error> {
+        String::from_utf8(decode(s))
+    }
+
+    /// Partial range, or None if the whole file or an error is sent
+    fn parse_range(header: &str, size: u64) -> Option<(u64, u64)> {
+        super::parse_range(header, size).ok().flatten()
+    }
+
+    #[test]
+    fn unsatisfiable_and_ignored_ranges_differ() {
+        for (header, size) in [("bytes=1000-", 1000), ("bytes=-0", 1000), ("bytes=0-", 0), ("bytes=-5", 0)] {
+            assert_eq!(super::parse_range(header, size), Err(Unsatisfiable), "{header}");
+        }
+        for header in ["bytes=-", "bytes=+1-2", "bytes=1-+2", "bytes=5-2", "bytes=0-1,3-4", "lines=0-1"] {
+            assert_eq!(super::parse_range(header, 1000), Ok(None), "{header}");
+        }
+    }
 
     // =====================================================================
     // resolve_path tests
@@ -995,14 +1091,14 @@ mod tests {
         // plus `%20` for the space. Re-encoding must produce a fully encoded
         // href — never `&#39;`, which would introduce a `#` fragment.
         let segments = decode_path_segments("/Peter's%20things");
-        assert_eq!(segments, vec!["Peter's things".to_string()]);
+        assert_eq!(segments, vec!["Peter's things".as_bytes().to_vec()]);
         assert_eq!(
             encode_absolute_path(&segments, true),
             "/Peter%27s%20things/"
         );
 
         let segments = decode_path_segments("/C++%20stuff");
-        assert_eq!(segments, vec!["C++ stuff".to_string()]);
+        assert_eq!(segments, vec!["C++ stuff".as_bytes().to_vec()]);
         assert_eq!(encode_absolute_path(&segments, true), "/C%2B%2B%20stuff/");
 
         let segments = decode_path_segments("/Peter%27s%20things/note.txt");
@@ -1123,7 +1219,7 @@ mod tests {
         assert_eq!(parse_range("bytes=1000-1999", 1000), None); // Start >= file_size
         assert_eq!(parse_range("bytes=500-400", 1000), None); // Start > end
         assert_eq!(parse_range("bytes=-0", 1000), None); // Zero suffix
-        assert_eq!(parse_range("bytes=-1001", 1000), None); // Suffix > file_size
+        assert_eq!(parse_range("bytes=-1001", 1000), Some((0, 999))); // Whole file (RFC 9110)
     }
 
     #[test]
@@ -1227,7 +1323,7 @@ mod tests {
         let _ = tokio::fs::create_dir(&temp_dir).await;
 
         let index_files = vec!["index.html".to_string(), "index.htm".to_string()];
-        let result = find_index_file(&temp_dir, &index_files).await;
+        let result = find_index_file(&temp_dir, &temp_dir, &index_files);
 
         assert!(result.is_none());
 
@@ -1246,7 +1342,7 @@ mod tests {
         let _ = tokio::fs::write(&index_htm, "test").await;
 
         let index_files = vec!["index.html".to_string(), "index.htm".to_string()];
-        let result = find_index_file(&temp_dir, &index_files).await;
+        let result = find_index_file(&temp_dir, &temp_dir, &index_files);
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().file_name().unwrap(), "index.html");
@@ -1267,7 +1363,7 @@ mod tests {
         let _ = tokio::fs::write(&index_htm, "test").await;
 
         let index_files = vec!["index.html".to_string(), "index.htm".to_string()];
-        let result = find_index_file(&temp_dir, &index_files).await;
+        let result = find_index_file(&temp_dir, &temp_dir, &index_files);
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().file_name().unwrap(), "index.htm");
@@ -1671,8 +1767,8 @@ mod tests {
     #[test]
     fn test_render_directory_html_basic() {
         let entries = vec![
-            DirEntry { name: "folder".to_string(), is_dir: true, size: 0, modified: Some(1700000000) },
-            DirEntry { name: "file.txt".to_string(), is_dir: false, size: 1024, modified: Some(1700000000) },
+            DirEntry { name: "folder".into(), is_dir: true, size: 0, modified: Some(1700000000) },
+            DirEntry { name: "file.txt".into(), is_dir: false, size: 1024, modified: Some(1700000000) },
         ];
         let html = render_directory_html("/test", &entries, SortBy::Name, SortDir::Asc);
 
@@ -1687,7 +1783,7 @@ mod tests {
     #[test]
     fn test_render_directory_html_escapes_xss() {
         let entries = vec![
-            DirEntry { name: "<script>alert('xss')</script>".to_string(), is_dir: false, size: 0, modified: None },
+            DirEntry { name: "<script>alert('xss')</script>".into(), is_dir: false, size: 0, modified: None },
         ];
         let html = render_directory_html("/test", &entries, SortBy::Name, SortDir::Asc);
 
@@ -1706,14 +1802,14 @@ mod tests {
         // Non-root should have parent link
         let html_sub = render_directory_html("/foo/bar", &entries, SortBy::Name, SortDir::Asc);
         assert!(html_sub.contains("class=\"entry parent\""));
-        assert!(html_sub.contains("href=\"/foo\""));
+        assert!(html_sub.contains("href=\"/foo/\""));
     }
 
     #[test]
     fn test_render_directory_html_encodes_special_chars_in_base_path() {
         let entries = vec![
-            DirEntry { name: "note.txt".to_string(), is_dir: false, size: 4, modified: None },
-            DirEntry { name: "more+stuff".to_string(), is_dir: true, size: 0, modified: None },
+            DirEntry { name: "note.txt".into(), is_dir: false, size: 4, modified: None },
+            DirEntry { name: "more+stuff".into(), is_dir: true, size: 0, modified: None },
         ];
 
         // Mixed encoding in the current path (literal `'`, encoded space) must
@@ -1762,7 +1858,7 @@ mod tests {
     }
 
     async fn collect_body(
-        response: Response<BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>>,
+        response: Response<Body>,
     ) -> String {
         let bytes = response.into_body().collect().await.expect("body").to_bytes();
         String::from_utf8(bytes.to_vec()).expect("utf8 body")
@@ -2187,7 +2283,7 @@ mod tests {
 
         // Test the render function directly instead
         let entries = vec![
-            DirEntry { name: "visible.txt".to_string(), is_dir: false, size: 7, modified: None },
+            DirEntry { name: "visible.txt".into(), is_dir: false, size: 7, modified: None },
         ];
         let html = render_directory_html("/", &entries, SortBy::Name, SortDir::Asc);
 

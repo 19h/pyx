@@ -132,7 +132,6 @@ fn nothing_outside_the_root_is_served() {
 }
 
 #[test]
-#[ignore = "M-static: index and .gz symlinks escape the root"]
 fn symlinks_cannot_leave_the_root() {
     use std::os::unix::fs::symlink;
     let (tree, port) = (tree(), free_port());

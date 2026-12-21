@@ -18,7 +18,7 @@ fn is_unreserved(byte: u8) -> bool {
 }
 
 /// Percent-decode a segment. Malformed escapes are literal text.
-fn decode(segment: &str) -> Vec<u8> {
+pub(crate) fn decode(segment: &str) -> Vec<u8> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

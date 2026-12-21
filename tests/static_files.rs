@@ -34,7 +34,6 @@ fn expected(first: Option<u64>, last: Option<u64>, len: u64) -> Option<(u64, u64
 }
 
 #[test]
-#[ignore = "M-static: range semantics"]
 fn ranges_match_reference_slice() {
     let s = site(&[]);
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
@@ -72,7 +71,6 @@ fn malformed_or_multi_ranges_return_the_whole_file() {
 }
 
 #[test]
-#[ignore = "M-static: If-Range ignored"]
 fn stale_if_range_returns_the_whole_file() {
     let s = site(&[("f", "0123456789")]);
     assert_eq!(s.get("/f", "Range: bytes=0-1\r\nIf-Range: \"stale\"\r\n").status, 200);
@@ -81,7 +79,6 @@ fn stale_if_range_returns_the_whole_file() {
 }
 
 #[test]
-#[ignore = "M-static: conditional requests"]
 fn conditional_requests() {
     let s = site(&[("f", "data")]);
     let first = s.get("/f", "");
@@ -102,7 +99,6 @@ fn conditional_requests() {
 }
 
 #[test]
-#[ignore = "M-static: gzip negotiation"]
 fn gzip_negotiation() {
     let s = site(&[("a.js", "PLAIN"), ("a.js.gz", "GZIPPED"), ("t.tar.gz", "TARBALL")]);
     for (accept, want) in [("gzip", "GZIPPED"), ("br, gzip;q=0.5", "GZIPPED"), ("gzip;q=0", "PLAIN"), ("identity", "PLAIN")] {
@@ -140,14 +136,12 @@ fn index_precedence_listing_off_and_methods() {
 }
 
 #[test]
-#[ignore = "M-static: index name that is a directory hides later indexes"]
 fn index_that_is_a_directory_is_skipped() {
     let s = site(&[("d/index.html/x", ""), ("d/second.html", "second")]);
     assert_eq!(s.get("/d/", "").text(), "second");
 }
 
 #[test]
-#[ignore = "M-static: no redirect to trailing slash"]
 fn directory_without_slash_redirects() {
     let s = site(&[("d/index.html", "x")]);
     let r = s.get("/d?q=1", "");
@@ -171,4 +165,34 @@ fn truncating_or_deleting_a_file_mid_download_is_survivable() {
         assert_eq!(s.get("/ok", "").text(), "fine");
         s.tree.file("big", &vec![b'x'; 32 * 1024 * 1024]);
     }
+}
+
+#[test]
+fn slash_redirect_stays_on_this_site() {
+    let s = site(&[("evil.test/index.html", "x"), ("a b/index.html", "x")]);
+    for (target, want) in [("//evil.test", "/evil.test/"), ("/a%20b", "/a%20b/"), ("///evil.test?x", "/evil.test/?x")] {
+        assert_eq!(s.get(target, "").header("location"), Some(want), "{target}");
+    }
+}
+
+#[test]
+fn not_modified_keeps_validators_and_405_names_methods() {
+    let s = site(&[("a.js", "PLAIN"), ("a.js.gz", "GZIPPED")]);
+    let plain = s.get("/a.js", "");
+    let gzip = s.get("/a.js", "Accept-Encoding: gzip\r\n");
+    assert_ne!(plain.header("etag"), gzip.header("etag"));
+    let again = s.get("/a.js", &format!("If-None-Match: {}\r\n", plain.header("etag").unwrap()));
+    assert_eq!((again.status, again.header("etag")), (304, plain.header("etag")));
+    assert!(again.header("vary").is_some());
+    let host = format!("localhost:{}", s.port);
+    assert_eq!(request(s.port, "PUT", "/a.js", &host, "", b"").header("allow"), Some("GET, HEAD"));
+}
+
+#[test]
+fn pipes_and_files_with_a_slash_are_not_served() {
+    let s = site(&[("f.txt", "x")]);
+    let pipe = s.tree.path().join("pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    assert_eq!(s.get("/pipe", "").status, 404);
+    assert_eq!(s.get("/f.txt/", "").status, 404);
 }

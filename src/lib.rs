@@ -320,13 +320,11 @@ fn run_quick_static_server(
     workers: usize,
     minify_html: bool,
 ) -> anyhow::Result<()> {
-    use bytes::Bytes;
-    use http::{Request, Response};
-    use http_body_util::{BodyExt, Full};
+    use http::Request;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    use server::static_files::{StaticFileConfig, StaticFileError, serve_static};
+    use server::static_files::{StaticFileConfig, serve_static};
     use std::convert::Infallible;
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
@@ -389,26 +387,8 @@ fn run_quick_static_server(
                         let method = req.method().clone();
                         let response = match serve_static(&req, &config).await {
                             Ok(resp) => resp,
-                            Err(e) => {
-                                let status = e.status_code();
-                                let body = match e {
-                                    StaticFileError::NotFound => "404 Not Found",
-                                    StaticFileError::Forbidden => "403 Forbidden",
-                                    StaticFileError::MethodNotAllowed => "405 Method Not Allowed",
-                                    StaticFileError::IoError(_) => "500 Internal Server Error",
-                                };
-                                Response::builder()
-                                    .status(status)
-                                    .header("content-type", "text/plain")
-                                    .body(
-                                        Full::new(Bytes::from(body))
-                                            .map_err(|e| match e {})
-                                            .boxed(),
-                                    )
-                                    .unwrap()
-                            }
+                            Err(e) => e.response(),
                         };
-                        
                         let response = if minify_html {
                             minify::minify_html_response(&method, response).await
                         } else {

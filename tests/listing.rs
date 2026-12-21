@@ -145,7 +145,6 @@ fn dot_segments_do_not_confuse_the_listing() {
 }
 
 #[test]
-#[ignore = "M-static: symlinked directories are listed as files"]
 fn symlinked_directory_is_listed_as_directory() {
     let tree = Tree::new(&[("real/x", "")]);
     std::os::unix::fs::symlink(tree.path().join("real"), tree.path().join("link")).unwrap();
@@ -157,7 +156,6 @@ fn symlinked_directory_is_listed_as_directory() {
 }
 
 #[test]
-#[ignore = "M-static: non-UTF-8 names produce dead links"]
 fn non_utf8_names_are_reachable() {
     let tree = Tree::new(&[]);
     tree.file(OsStr::from_bytes(b"caf\xe9.txt"), b"latin1");
@@ -168,7 +166,6 @@ fn non_utf8_names_are_reachable() {
 }
 
 #[test]
-#[ignore = "M-static: dotfiles are hidden but served"]
 fn dotfiles_are_neither_listed_nor_served() {
     let tree = Tree::new(&[(".env", "SECRET"), (".git/config", "SECRET"), ("ok", "")]);
     let port = free_port();

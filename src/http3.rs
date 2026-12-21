@@ -14,7 +14,7 @@ use crate::proxy::{ProxyError, ProxyRoute, ReverseProxy};
 use crate::routing::{MatchResult, Router};
 use crate::server::static_files::{StaticFileConfig, serve_static};
 use crate::tls::TlsManager;
-use crate::{Body, BoxError, full_body};
+use crate::{Body, BoxError};
 
 use bytes::{Buf, BufMut, Bytes};
 use h3::server::RequestStream;
@@ -469,13 +469,7 @@ async fn execute_action(
                     apply_expires(&mut response, route.expires);
                     Ok(response)
                 }
-                Err(e) => {
-                    let status = e.status_code();
-                    Ok(Response::builder()
-                        .status(status)
-                        .body(full_body(e.to_string()))
-                        .unwrap())
-                }
+                Err(e) => Ok(e.response()),
             }
         }
 
