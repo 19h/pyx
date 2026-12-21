@@ -39,7 +39,6 @@ static MOTD: &str = r#"
  .-. \  \ | /_____   ____.'_| \_'._.'_/
 / _ \_\ | | ______/ |___. '.   _> _ <_
 |_\`.___/ |_\           '._| /_.' '._\
-                  1.0
 "#;
 
 /// pyx reverse proxy
@@ -114,6 +113,10 @@ enum ServiceCommand {
         #[arg(long, default_value = "/etc/systemd/system")]
         unit_dir: PathBuf,
 
+        /// Account the service runs as (default: root)
+        #[arg(long)]
+        user: Option<String>,
+
         /// Write the unit but do not enable it at boot
         #[arg(long)]
         no_enable: bool,
@@ -146,9 +149,10 @@ enum ServiceCommand {
 
 /// Command-line entry point, called by the `pyx` binary.
 pub fn run() -> anyhow::Result<()> {
-    println!("{}", MOTD);
-
     let args = Args::parse();
+    if !args.json_logs {
+        println!("{}{:>21}\n", MOTD, env!("CARGO_PKG_VERSION"));
+    }
 
     // Needed by libraries that do not take a provider, such as the ACME client
     rustls::crypto::aws_lc_rs::default_provider()
@@ -168,12 +172,14 @@ pub fn run() -> anyhow::Result<()> {
                     config_file,
                     name,
                     unit_dir,
+                    user,
                     no_enable,
                     no_start,
                 } => systemd::install(systemd::InstallOptions {
                     config_file,
                     name,
                     unit_dir,
+                    user,
                     enable: !no_enable,
                     start: !no_start,
                 }),
@@ -241,11 +247,18 @@ pub fn run() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
+    let pid_file = resolved.pid_file.clone();
+
     // Run server
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         if resolved.listeners.is_empty() && resolved.tcp_listeners.is_empty() {
             anyhow::bail!("nothing to do: the configuration has no hosts");
         }
+
+        let limits = std::sync::Arc::new(limits::ConnectionLimits::new(
+            resolved.max_connections,
+            resolved.max_connections_per_ip,
+        ));
 
         // Start TCP proxies
         let mut tcp_tasks = tokio::task::JoinSet::new();
@@ -253,14 +266,15 @@ pub fn run() -> anyhow::Result<()> {
             let proxy = tcp_proxy::TcpProxy::new(config)
                 .map_err(|e| anyhow::anyhow!("TCP listener {}: {}", config.addr, e))?;
             let listener = proxy.bind().await?;
-            tcp_tasks.spawn(proxy.serve(listener));
+            tcp_tasks.spawn(proxy.serve(listener, limits.clone()));
         }
         if !tcp_tasks.is_empty() {
             info!("Started {} TCP proxy listeners", tcp_tasks.len());
         }
 
         let resolved_arc = std::sync::Arc::new(resolved);
-        let server = server::Server::new((*resolved_arc).clone(), config.clone());
+        let server =
+            server::Server::new((*resolved_arc).clone(), config.clone(), limits.clone());
 
         // Start HTTP/3 server if enabled
         std::sync::Arc::new(http3::Http3Server::new(
@@ -268,19 +282,19 @@ pub fn run() -> anyhow::Result<()> {
             server.router(),
             server.proxy(),
             server.tls_manager(),
-            server.limits(),
+            limits.clone(),
         ))
         .start()?;
 
-        // Handle shutdown signal
+        let mut signals = Signals::new()?;
+        let signal_limits = limits.clone();
         tokio::spawn(async move {
-            if let Err(e) = tokio::signal::ctrl_c().await {
-                error!("Failed to listen for ctrl-c: {}", e);
-                return;
-            }
-            info!("Received shutdown signal");
-            // Graceful shutdown would go here
-            std::process::exit(0);
+            signals.next().await;
+            info!("Shutting down, waiting for requests in progress");
+            signal_limits.begin_shutdown();
+            signals.next().await;
+            info!("Second signal, exiting now");
+            std::process::exit(1);
         });
 
         // Returns at once if there are only TCP listeners
@@ -288,10 +302,46 @@ pub fn run() -> anyhow::Result<()> {
         while let Some(result) = tcp_tasks.join_next().await {
             result?;
         }
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, limits.drained()).await.is_err() {
+            info!("Closing connections that are still open");
+        }
         Ok(())
-    })?;
+    });
 
-    Ok(())
+    if let Some(pid_path) = &pid_file {
+        let _ = std::fs::remove_file(pid_path);
+    }
+    // Do not wait for blocking tasks, such as a slow DNS lookup
+    runtime.shutdown_background();
+    result
+}
+
+/// Longest time that open connections can delay the exit
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Requests to stop: Ctrl-C and, on Unix, SIGTERM
+struct Signals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = self.terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn init_logging(level: &str, json: bool) -> anyhow::Result<()> {

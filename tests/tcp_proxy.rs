@@ -103,3 +103,67 @@ fn a_dead_backend_is_taken_out_and_put_back() {
     });
     wait_for(b"back");
 }
+
+fn transparent(backend: u16) -> (Pyx, u16, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, k, _) = cert(dir.path(), "c", &["a.test"]);
+    let port = free_port();
+    let pyx = Pyx::start(
+        &format!(
+            "hosts:\n  \"tcp:{port}\":\n    listen: {{host: 127.0.0.1, port: {port}, type: tcp}}\n    \
+             tls: {{certificate-file: {}, key-file: {}, transparent-upgrade: ON}}\n    \
+             backends: [{{host: 127.0.0.1, port: {backend}}}]\n",
+            c.display(),
+            k.display()
+        ),
+        &[port],
+    );
+    (pyx, port, dir)
+}
+
+#[test]
+fn transparent_tls_lets_the_server_speak_first() {
+    let b = backend(|mut s| {
+        let _ = s.write_all(b"220 hi\r\n");
+        let mut buf = [0; 4];
+        if s.read_exact(&mut buf).is_ok() {
+            let _ = s.write_all(&buf);
+        }
+    });
+    let (_p, port, _dir) = transparent(b);
+    let mut s = connect(port);
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut greeting = [0; 8];
+    s.read_exact(&mut greeting).expect("no greeting");
+    s.write_all(b"EHLO").unwrap();
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest).unwrap();
+    assert_eq!((&greeting[..], &rest[..]), (&b"220 hi\r\n"[..], &b"EHLO"[..]));
+}
+
+#[test]
+fn transparent_tls_accepts_split_client_hello_and_plaintext() {
+    let b = backend(|mut s| {
+        let mut buf = [0; 5];
+        if s.read_exact(&mut buf).is_ok() {
+            let _ = s.write_all(&buf);
+        }
+    });
+    let (_p, port, _dir) = transparent(b);
+    assert_eq!(raw(port, b"plain"), b"plain");
+
+    let config = std::sync::Arc::new(trusting_client(rustls::DEFAULT_VERSIONS));
+    let mut tls = rustls::ClientConnection::new(config, "a.test".try_into().unwrap()).unwrap();
+    let mut hello = Vec::new();
+    tls.write_tls(&mut hello).unwrap();
+    let mut s = connect(port);
+    s.set_nodelay(true).unwrap();
+    s.write_all(&hello[..3]).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    s.write_all(&hello[3..]).unwrap();
+    let mut stream = rustls::Stream::new(&mut tls, &mut s);
+    stream.write_all(b"hello").unwrap();
+    let mut echo = [0; 5];
+    stream.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"hello");
+}

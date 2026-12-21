@@ -9,13 +9,14 @@
 //!
 //! ## Security: Certificate Privacy
 //!
-//! Certificates are only returned when the SNI exactly matches a configured hostname.
+//! Certificates are only returned when the SNI matches a configured hostname.
 //! This prevents information disclosure about which domains are hosted on the server.
 //! Connections without matching SNI (including IP address connections) will fail the
-//! TLS handshake rather than leak certificate information.
+//! TLS handshake rather than leak certificate information, unless a host on the listener
+//! has `sni-fallback: ON`.
 
+use crate::config::TlsListenerConfig;
 use dashmap::DashMap;
-use parking_lot::RwLock;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::ServerConfig;
@@ -47,6 +48,7 @@ impl NegotiatedProtocol {
 }
 
 /// TLS configuration manager
+#[derive(Default)]
 pub struct TlsManager {
     /// Certificate resolver
     resolver: Arc<SniResolver>,
@@ -62,111 +64,63 @@ pub struct TlsStats {
     pub handshakes_failed: AtomicU64,
 }
 
-/// SNI-based certificate resolver
+/// Certificates by hostname
+#[derive(Default)]
 pub struct SniResolver {
-    /// Certified keys indexed by hostname
     certs: DashMap<String, Arc<rustls::sign::CertifiedKey>>,
-    /// Default certificate for unknown SNI (None by default for security)
-    default_cert: RwLock<Option<Arc<rustls::sign::CertifiedKey>>>,
-    /// Whether to use default certificate fallback (false by default to prevent info disclosure)
-    use_default_fallback: bool,
-}
-
-impl fmt::Debug for SniResolver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SniResolver")
-            .field("cert_count", &self.certs.len())
-            .field("has_default", &self.default_cert.read().is_some())
-            .field("use_default_fallback", &self.use_default_fallback)
-            .finish()
-    }
 }
 
 impl SniResolver {
-    /// Create a new SNI resolver with default fallback disabled (secure by default)
-    pub fn new() -> Self {
-        Self {
-            certs: DashMap::new(),
-            default_cert: RwLock::new(None),
-            use_default_fallback: false,
-        }
-    }
-
-    /// Create a new SNI resolver with configurable default fallback behavior
-    pub fn with_default_fallback(use_fallback: bool) -> Self {
-        Self {
-            certs: DashMap::new(),
-            default_cert: RwLock::new(None),
-            use_default_fallback: use_fallback,
-        }
-    }
-
     /// Add a certificate for a hostname
     pub fn add_cert(&self, hostname: &str, certified_key: Arc<rustls::sign::CertifiedKey>) {
         self.certs.insert(hostname.to_lowercase(), certified_key);
     }
 
-    /// Set the default certificate (only used if use_default_fallback is true)
-    pub fn set_default(&self, certified_key: Arc<rustls::sign::CertifiedKey>) {
-        *self.default_cert.write() = Some(certified_key);
+    fn get(&self, hostname: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.certs.get(hostname).map(|cert| Arc::clone(&cert))
+    }
+
+    /// Certificate for a server name: exact match, then wildcard, then the fallback host.
+    fn select(
+        &self,
+        server_name: Option<&str>,
+        fallback: Option<&str>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let by_name = server_name.and_then(|name| {
+            let name = name.to_lowercase();
+            self.get(&name)
+                .or_else(|| self.get(&format!("*{}", &name[name.find('.')?..])))
+        });
+        // Without a fallback host, unknown names learn nothing about this server.
+        by_name.or_else(|| self.get(&fallback?.to_lowercase()))
     }
 }
 
-impl ResolvesServerCert for SniResolver {
+/// The certificates as seen through one listener
+struct ListenerResolver {
+    certs: Arc<SniResolver>,
+    fallback_host: Option<String>,
+}
+
+impl fmt::Debug for ListenerResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListenerResolver")
+            .field("cert_count", &self.certs.certs.len())
+            .field("fallback_host", &self.fallback_host)
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for ListenerResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let sni = client_hello.server_name()?;
-        let sni_lower = sni.to_lowercase();
-
-        // Try exact match first
-        if let Some(cert) = self.certs.get(&sni_lower) {
-            return Some(cert.clone());
-        }
-
-        // Try wildcard match
-        if let Some(dot_pos) = sni_lower.find('.') {
-            let wildcard = format!("*{}", &sni_lower[dot_pos..]);
-            if let Some(cert) = self.certs.get(&wildcard) {
-                return Some(cert.clone());
-            }
-        }
-
-        // Optionally fall back to default certificate
-        // By default this is disabled to prevent information disclosure
-        if self.use_default_fallback {
-            self.default_cert.read().clone()
-        } else {
-            None
-        }
+        self.certs
+            .select(client_hello.server_name(), self.fallback_host.as_deref())
     }
 }
 
 impl TlsManager {
-    /// Create a new TLS manager with default fallback disabled (secure by default)
     pub fn new() -> Self {
-        let resolver = Arc::new(SniResolver::new());
-
-        Self {
-            resolver,
-            stats: TlsStats::default(),
-        }
-    }
-
-    /// Create a new TLS manager with configurable default certificate fallback
-    ///
-    /// # Arguments
-    /// * `use_default_fallback` - If true, connections with non-matching SNI will receive
-    ///   the default certificate. If false (recommended), they will be rejected.
-    ///
-    /// # Security
-    /// Setting this to `true` may leak information about which certificates exist on the server.
-    /// Only enable if you need backward compatibility with clients that don't support SNI.
-    pub fn with_default_fallback(use_fallback: bool) -> Self {
-        let resolver = Arc::new(SniResolver::with_default_fallback(use_fallback));
-
-        Self {
-            resolver,
-            stats: TlsStats::default(),
-        }
+        Self::default()
     }
 
     /// Load a certificate and key for a hostname
@@ -178,14 +132,7 @@ impl TlsManager {
     ) -> anyhow::Result<()> {
         let (certs, key) = load_cert_files(cert_path.as_ref(), key_path.as_ref())?;
         let certified_key = certified_key(certs, key)?;
-        let certified_key = Arc::new(certified_key);
-
-        self.resolver.add_cert(hostname, certified_key.clone());
-
-        // Set as default if this is the first cert
-        if self.resolver.default_cert.read().is_none() {
-            self.resolver.set_default(certified_key);
-        }
+        self.resolver.add_cert(hostname, Arc::new(certified_key));
 
         info!("Loaded TLS certificate for {}", hostname);
         Ok(())
@@ -200,46 +147,31 @@ impl TlsManager {
     ) -> anyhow::Result<()> {
         let certs = parse_certs(cert_pem.as_bytes())?;
         let certified_key = certified_key(certs, parse_private_key(key_pem.as_bytes())?)?;
-        let certified_key = Arc::new(certified_key);
-
-        self.resolver.add_cert(hostname, certified_key.clone());
-
-        if self.resolver.default_cert.read().is_none() {
-            self.resolver.set_default(certified_key);
-        }
+        self.resolver.add_cert(hostname, Arc::new(certified_key));
 
         info!("Loaded TLS certificate for {}", hostname);
         Ok(())
     }
 
-    /// Build the server configuration with ALPN support for HTTP/2
-    pub fn build_server_config(&self) -> anyhow::Result<Arc<ServerConfig>> {
-        let mut config = server_config_builder()?
-            .with_cert_resolver(self.resolver.clone());
-
-        // Enable ALPN for HTTP/2 and HTTP/1.1
-        // Order matters: h2 is preferred over http/1.1
-        config.alpn_protocols = vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()];
-
-        Ok(Arc::new(config))
-    }
-
-    /// Build the server configuration with HTTP/1.1 only (no HTTP/2)
-    pub fn build_server_config_http1_only(&self) -> anyhow::Result<Arc<ServerConfig>> {
-        let mut config = server_config_builder()?
-            .with_cert_resolver(self.resolver.clone());
-
-        // Only advertise HTTP/1.1
-        config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
-
-        Ok(Arc::new(config))
-    }
-
-    /// Build the TLS configuration for HTTP/3
-    pub fn build_server_config_http3(&self) -> anyhow::Result<ServerConfig> {
-        let mut config = server_config_builder()?
-            .with_cert_resolver(self.resolver.clone());
-        config.alpn_protocols = vec![crate::http3::ALPN_H3.to_vec()];
+    /// Build the TLS configuration of one listener. `alpn` is in order of preference.
+    pub fn build_server_config(
+        &self,
+        listener: &TlsListenerConfig,
+        alpn: &[&[u8]],
+    ) -> anyhow::Result<ServerConfig> {
+        let versions: &[_] = if listener.tls13_only {
+            &[&rustls::version::TLS13]
+        } else {
+            rustls::DEFAULT_VERSIONS
+        };
+        let mut config = ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(versions)?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ListenerResolver {
+                certs: Arc::clone(&self.resolver),
+                fallback_host: listener.fallback_host.clone(),
+            }));
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         Ok(config)
     }
 
@@ -371,26 +303,6 @@ mod tests {
     }
 
     // =====================================================================
-    // SniResolver tests
-    // =====================================================================
-
-    #[test]
-    fn test_sni_resolver_creation() {
-        let resolver = SniResolver::new();
-        assert!(resolver.certs.is_empty());
-        assert!(resolver.default_cert.read().is_none());
-    }
-
-    #[test]
-    fn test_sni_resolver_debug() {
-        let resolver = SniResolver::new();
-        let debug_str = format!("{:?}", resolver);
-        assert!(debug_str.contains("SniResolver"));
-        assert!(debug_str.contains("cert_count"));
-        assert!(debug_str.contains("has_default"));
-    }
-
-    // =====================================================================
     // TlsStats tests
     // =====================================================================
 
@@ -447,44 +359,29 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // =====================================================================
-    // Default fallback behavior tests
-    // =====================================================================
-
     #[test]
-    fn test_resolver_secure_by_default() {
-        let resolver = SniResolver::new();
-        assert!(!resolver.use_default_fallback);
-    }
-
-    #[test]
-    fn test_resolver_with_fallback_enabled() {
-        let resolver = SniResolver::with_default_fallback(true);
-        assert!(resolver.use_default_fallback);
-    }
-
-    #[test]
-    fn test_resolver_with_fallback_disabled() {
-        let resolver = SniResolver::with_default_fallback(false);
-        assert!(!resolver.use_default_fallback);
-    }
-
-    #[test]
-    fn test_manager_secure_by_default() {
-        let manager = TlsManager::new();
-        assert!(!manager.resolver.use_default_fallback);
-    }
-
-    #[test]
-    fn test_manager_with_fallback_enabled() {
-        let manager = TlsManager::with_default_fallback(true);
-        assert!(manager.resolver.use_default_fallback);
-    }
-
-    #[test]
-    fn test_manager_with_fallback_disabled() {
-        let manager = TlsManager::with_default_fallback(false);
-        assert!(!manager.resolver.use_default_fallback);
+    fn certificate_selection() {
+        let resolver = SniResolver::default();
+        let add = |name: &str| {
+            let made = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+            let certs = parse_certs(made.cert.pem().as_bytes()).unwrap();
+            let key = parse_private_key(made.signing_key.serialize_pem().as_bytes()).unwrap();
+            let key = Arc::new(certified_key(certs, key).unwrap());
+            resolver.add_cert(name, Arc::clone(&key));
+            key
+        };
+        let (exact, wildcard) = (add("A.test"), add("*.w.test"));
+        let is = |name: Option<&str>, fallback: Option<&str>, want: Option<&Arc<_>>| {
+            let got = resolver.select(name, fallback);
+            assert_eq!(got.as_ref().map(Arc::as_ptr), want.map(Arc::as_ptr), "{name:?} {fallback:?}");
+        };
+        is(Some("a.TEST"), None, Some(&exact));
+        is(Some("x.w.test"), Some("a.test"), Some(&wildcard));
+        for unknown in [Some("w.test"), Some("x.y.w.test"), Some("b.test"), Some("localhost"), None] {
+            is(unknown, None, None);
+            is(unknown, Some("a.test"), Some(&exact));
+            is(unknown, Some("missing.test"), None);
+        }
     }
 
     // =====================================================================
@@ -509,16 +406,6 @@ mod tests {
         assert_eq!(manager.stats.handshakes_started.load(Ordering::Relaxed), 100);
         assert_eq!(manager.stats.handshakes_completed.load(Ordering::Relaxed), 90);
         assert_eq!(manager.stats.handshakes_failed.load(Ordering::Relaxed), 10);
-    }
-
-    #[test]
-    fn test_manager_build_server_config() {
-
-        let manager = TlsManager::new();
-
-        // Should be able to build config even without certs (will fail on actual use)
-        let config = manager.build_server_config();
-        assert!(config.is_ok());
     }
 
     #[test]

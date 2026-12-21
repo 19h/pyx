@@ -12,6 +12,8 @@ pub struct InstallOptions {
     pub config_file: PathBuf,
     pub name: String,
     pub unit_dir: PathBuf,
+    /// Account to run as; root if None
+    pub user: Option<String>,
     pub enable: bool,
     pub start: bool,
 }
@@ -37,7 +39,12 @@ pub fn install(options: InstallOptions) -> anyhow::Result<()> {
             options.config_file.display()
         )
     })?;
-    let unit = render_unit(&unit_name, &binary, &config_file);
+    if let Some(user) = &options.user {
+        if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) {
+            bail!("invalid user name '{user}'");
+        }
+    }
+    let unit = render_unit(&unit_name, &binary, &config_file, options.user.as_deref());
 
     fs::create_dir_all(&options.unit_dir).with_context(|| {
         format!(
@@ -60,6 +67,10 @@ pub fn install(options: InstallOptions) -> anyhow::Result<()> {
     }
 
     println!("Installed {unit_name} for config {}", config_file.display());
+    match &options.user {
+        Some(user) => println!("{user} must be able to read the config, certificates and keys."),
+        None => println!("The service runs as root. Use --user to run it as another account."),
+    }
     Ok(())
 }
 
@@ -67,12 +78,16 @@ pub fn remove(options: RemoveOptions) -> anyhow::Result<()> {
     let unit_name = normalize_unit_name(&options.name)?;
     let unit_path = options.unit_dir.join(&unit_name);
 
+    // Both fail if the unit is not loaded, which must not keep the file from being removed.
     if options.stop {
-        run_systemctl(&["stop", &unit_name])?;
+        if let Err(error) = run_systemctl(&["stop", &unit_name]) {
+            eprintln!("Continuing: {error}");
+        }
     }
-
     if options.disable {
-        run_systemctl(&["disable", &unit_name])?;
+        if let Err(error) = run_systemctl(&["disable", &unit_name]) {
+            eprintln!("Continuing: {error}");
+        }
     }
 
     match fs::remove_file(&unit_path) {
@@ -94,7 +109,8 @@ pub fn remove(options: RemoveOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn render_unit(unit_name: &str, binary: &Path, config_file: &Path) -> String {
+fn render_unit(unit_name: &str, binary: &Path, config_file: &Path, user: Option<&str>) -> String {
+    let user = user.map(|user| format!("User={user}\n")).unwrap_or_default();
     format!(
         "\
 [Unit]
@@ -105,13 +121,22 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart={} --config {}
+{user}ExecStart={} --config {}
 Restart=on-failure
 RestartSec=5s
+TimeoutStopSec=40s
 LimitNOFILE=1048576
+StateDirectory=pyx
+StateDirectoryMode=0700
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
+ProtectSystem=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
@@ -153,6 +178,9 @@ fn systemd_escape_arg(path: &Path) -> String {
             b'/' | b'.' | b'_' | b'-' | b'@' | b':' | b'+' | b'=' | b',' => {
                 vec![byte as char]
             }
+            // Also expanded in quoted and escaped form
+            b'%' => vec!['%', '%'],
+            b'$' => vec!['$', '$'],
             b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => vec![byte as char],
             _ => format!("\\x{byte:02x}").chars().collect(),
         })
@@ -198,7 +226,9 @@ mod tests {
             "pyx-example.service",
             Path::new("/usr/bin/pyx"),
             Path::new("/etc/pyx/example.yaml"),
+            None,
         );
+        assert!(!unit.contains("User="));
 
         assert!(unit.contains("ExecStart=/usr/bin/pyx --config /etc/pyx/example.yaml"));
         assert!(unit.contains("WantedBy=multi-user.target"));
@@ -209,10 +239,12 @@ mod tests {
         let unit = render_unit(
             "pyx-example.service",
             Path::new("/opt/pyx current/pyx"),
-            Path::new("/etc/pyx/example config.yaml"),
+            Path::new("/etc/pyx/example config%i$HOME.yaml"),
+            Some("pyx"),
         );
+        assert!(unit.contains("\nUser=pyx\n"));
 
         assert!(unit.contains("/opt/pyx\\x20current/pyx"));
-        assert!(unit.contains("/etc/pyx/example\\x20config.yaml"));
+        assert!(unit.contains("/etc/pyx/example\\x20config%%i$$HOME.yaml"));
     }
 }

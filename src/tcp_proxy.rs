@@ -8,6 +8,7 @@
 //! - Bidirectional stream copying
 
 use crate::config::{ResolvedBackend, ResolvedHealthConfig, ResolvedTcpListener, ResolvedTcpTlsConfig};
+use crate::limits::{ConnectionLimits, accept};
 use parking_lot::RwLock;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tracing::{debug, info, trace, warn};
 
 /// Statistics for a TCP proxy listener
@@ -179,6 +180,63 @@ fn looks_like_tls_client_hello(hdr: &[u8]) -> bool {
     hdr[5] == 0x01
 }
 
+/// Like `looks_like_tls_client_hello`, but None if more bytes are needed to decide.
+fn sniff_client_hello(start: &[u8]) -> Option<bool> {
+    const PREFIX: [u8; 2] = [0x16, 0x03];
+    let known = start.len().min(PREFIX.len());
+    if start[..known] != PREFIX[..known] {
+        return Some(false);
+    }
+    (start.len() >= 6).then(|| looks_like_tls_client_hello(start))
+}
+
+/// Whether the client opens with TLS. Leaves the data in the socket.
+async fn client_speaks_tls(stream: &TcpStream) -> bool {
+    let mut start = [0u8; 6];
+    let mut previous = 0;
+    loop {
+        match stream.peek(&mut start).await {
+            // Closed or broken: no more bytes will come
+            Ok(0) | Err(_) => return false,
+            Ok(n) => {
+                if let Some(answer) = sniff_client_hello(&start[..n]) {
+                    return answer;
+                }
+                // Peeking returns at once while there is unread data
+                if n == previous {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                previous = n;
+            }
+        }
+    }
+}
+
+/// Weight factor for a backend, given its mean latency and those of the other backends.
+///
+/// The others are the reference, because a backend's own latency would otherwise raise the
+/// deviation so much that small groups could never reach the threshold.
+fn latency_factor(own: f64, others: &[f64], sigma: f64) -> f64 {
+    if others.is_empty() {
+        return 1.0;
+    }
+    let mean = others.iter().sum::<f64>() / others.len() as f64;
+    let variance = others.iter().map(|m| (m - mean).powi(2)).sum::<f64>() / others.len() as f64;
+    // Similar backends must not be told apart by noise (values are in microseconds)
+    let deviation = variance.sqrt().max(mean * 0.25).max(100.0);
+    let z_score = (own - mean) / deviation;
+
+    if z_score > sigma {
+        // Exponential decay for high-latency backends
+        (1.0 / (1.0 + (z_score - sigma))).max(0.1)
+    } else if z_score < -sigma {
+        // Slight boost for fast backends
+        1.2
+    } else {
+        1.0
+    }
+}
+
 /// Load TLS server configuration from certificate and key files
 fn load_tls_config(tls_config: &ResolvedTcpTlsConfig) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let (certs, key) = crate::tls::load_cert_files(&tls_config.cert_path, &tls_config.key_path)?;
@@ -272,8 +330,7 @@ impl TcpProxy {
     }
 
     /// Accept and proxy connections
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
-
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, limits: Arc<ConnectionLimits>) {
         let tls_mode = match (&self.tls_acceptor, self.tls_config.as_ref().map(|c| c.transparent_upgrade)) {
             (Some(_), Some(true)) => "TLS with transparent upgrade",
             (Some(_), _) => "TLS only",
@@ -294,20 +351,28 @@ impl TcpProxy {
         });
 
         // Accept connections
+        let shutdown = limits.shutdown();
+        tokio::pin!(shutdown);
         loop {
-            match listener.accept().await {
-                Ok((stream, peer_addr)) => {
-                    let proxy = Arc::clone(&self);
-                    tokio::spawn(async move {
-                        if let Err(e) = proxy.handle_connection(stream, peer_addr).await {
-                            trace!("Connection from {} error: {}", peer_addr, e);
-                        }
-                    });
-                }
+            let (stream, peer_addr) = tokio::select! {
+                connection = accept(&listener) => connection,
+                _ = &mut shutdown => return,
+            };
+            // Clients of databases and the like may well open many connections
+            let guard = match limits.acquire_total() {
+                Ok(guard) => guard,
                 Err(e) => {
-                    warn!("TCP proxy accept error: {}", e);
+                    warn!("Rejecting {}: {}", peer_addr, e);
+                    continue;
                 }
-            }
+            };
+            let proxy = Arc::clone(&self);
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Err(e) = proxy.handle_connection(stream, peer_addr).await {
+                    trace!("Connection from {} error: {}", peer_addr, e);
+                }
+            });
         }
     }
 
@@ -391,30 +456,27 @@ impl TcpProxy {
         acceptor: &TlsAcceptor,
         handshake_timeout: Duration,
     ) -> anyhow::Result<()> {
-        // Wait for stream to be readable and peek at first bytes
-        let is_tls = match tokio::time::timeout(handshake_timeout, async {
-            stream.readable().await.ok();
-            let mut hdr = [0u8; 6];
-            match stream.peek(&mut hdr).await {
-                Ok(n) if n >= 6 => looks_like_tls_client_hello(&hdr),
-                Ok(_) => false,
-                Err(_) => false,
-            }
-        }).await {
-            Ok(v) => v,
-            Err(_) => {
-                debug!("{}: timeout while sniffing for TLS", peer_addr);
-                return Ok(());
-            }
+        // Connect first: with protocols like MySQL or SMTP the server speaks first, and then
+        // the client says nothing until it does.
+        let backend = self.connect_backend(peer_addr).await?;
+        let is_tls = tokio::select! {
+            biased;
+            is_tls = client_speaks_tls(&stream) => is_tls,
+            _ = backend.readable() => false,
+            // Neither side speaks; let the idle timeout decide
+            _ = tokio::time::sleep(handshake_timeout) => false,
         };
 
         if is_tls {
             debug!("{}: detected TLS ClientHello, upgrading connection", peer_addr);
-            self.handle_tls_connection(stream, peer_addr, acceptor, handshake_timeout).await
+            match self.accept_tls(stream, peer_addr, acceptor, handshake_timeout).await {
+                Some(stream) => self.tunnel(stream, backend).await,
+                None => Ok(()),
+            }
         } else {
             debug!("{}: plaintext detected, proceeding without TLS", peer_addr);
             self.stats.plaintext_connections.fetch_add(1, Ordering::Relaxed);
-            self.proxy_stream(stream, peer_addr).await
+            self.tunnel(stream, backend).await
         }
     }
 
@@ -426,74 +488,83 @@ impl TcpProxy {
         acceptor: &TlsAcceptor,
         handshake_timeout: Duration,
     ) -> anyhow::Result<()> {
-        // Perform TLS handshake with timeout
-        let tls_stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
-            Ok(Ok(s)) => {
+        match self.accept_tls(stream, peer_addr, acceptor, handshake_timeout).await {
+            Some(stream) => self.proxy_stream(stream, peer_addr).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Perform TLS handshake with timeout
+    async fn accept_tls(
+        &self,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+        acceptor: &TlsAcceptor,
+        handshake_timeout: Duration,
+    ) -> Option<TlsStream<TcpStream>> {
+        match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
+            Ok(Ok(stream)) => {
                 self.stats.tls_connections.fetch_add(1, Ordering::Relaxed);
                 debug!("{}: TLS handshake completed", peer_addr);
-                s
+                Some(stream)
             }
             Ok(Err(e)) => {
                 debug!("{}: TLS handshake failed: {}", peer_addr, e);
-                return Ok(());
+                None
             }
             Err(_) => {
                 debug!("{}: TLS handshake timeout", peer_addr);
-                return Ok(());
+                None
             }
-        };
-
-        self.proxy_stream(tls_stream, peer_addr).await
+        }
     }
 
     /// Proxy a stream (either TLS or plaintext) to backend
-    async fn proxy_stream<S>(&self, mut stream: S, peer_addr: SocketAddr) -> anyhow::Result<()>
+    async fn proxy_stream<S>(&self, stream: S, peer_addr: SocketAddr) -> anyhow::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        // Select backend
-        let backend = match self.select_backend() {
-            Some(b) => b,
-            None => {
-                self.stats.failed_connections.fetch_add(1, Ordering::Relaxed);
-                return Err(anyhow::anyhow!("No healthy backends"));
-            }
-        };
+        let backend = self.connect_backend(peer_addr).await?;
+        self.tunnel(stream, backend).await
+    }
 
+    /// Select a backend and connect to it
+    async fn connect_backend(&self, peer_addr: SocketAddr) -> anyhow::Result<TcpStream> {
+        let Some(backend) = self.select_backend() else {
+            self.stats.failed_connections.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("No healthy backends");
+        };
         trace!("Proxying {} -> {}", peer_addr, backend.addr);
 
-        // Connect to backend with timeout
         let start = Instant::now();
-        let mut backend_stream = match tokio::time::timeout(
+        let connected = tokio::time::timeout(
             self.health_config.connect_timeout,
             TcpStream::connect(&backend.addr),
-        ).await {
-            Ok(Ok(s)) => {
+        )
+        .await;
+        let error = match connected {
+            Ok(Ok(stream)) => {
                 backend.record_latency(start.elapsed());
                 backend.mark_healthy(self.health_config.healthy_threshold);
-                s
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
             }
-            Ok(Err(e)) => {
-                backend.mark_unhealthy(self.health_config.unhealthy_threshold);
-                self.stats.failed_connections.fetch_add(1, Ordering::Relaxed);
-                return Err(anyhow::anyhow!("Backend connect error: {}", e));
-            }
-            Err(_) => {
-                backend.mark_unhealthy(self.health_config.unhealthy_threshold);
-                self.stats.failed_connections.fetch_add(1, Ordering::Relaxed);
-                return Err(anyhow::anyhow!("Backend connect timeout"));
-            }
+            Ok(Err(e)) => anyhow::anyhow!("Backend connect error: {}", e),
+            Err(_) => anyhow::anyhow!("Backend connect timeout"),
         };
+        backend.mark_unhealthy(self.health_config.unhealthy_threshold);
+        self.stats.failed_connections.fetch_add(1, Ordering::Relaxed);
+        Err(error)
+    }
 
-        // Set TCP options on backend
-        let _ = backend_stream.set_nodelay(true);
-
-        // Bidirectional copy
-        let (bytes_sent, bytes_received) = self.copy_bidirectional_generic(&mut stream, &mut backend_stream).await?;
-
-        self.stats.bytes_sent.fetch_add(bytes_sent, Ordering::Relaxed);
-        self.stats.bytes_received.fetch_add(bytes_received, Ordering::Relaxed);
-
+    /// Copy between client and backend until both are done
+    async fn tunnel<S>(&self, mut stream: S, mut backend: TcpStream) -> anyhow::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (sent, received) = self.copy_bidirectional_generic(&mut stream, &mut backend).await?;
+        self.stats.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+        self.stats.bytes_received.fetch_add(received, Ordering::Relaxed);
         Ok(())
     }
 
@@ -579,66 +650,26 @@ impl TcpProxy {
 
     /// Update backend weights based on latency statistics
     fn update_latency_weights(&self) {
-        let sigma = self.health_config.sigma_threshold;
+        let measured: Vec<(&Arc<BackendState>, f64)> = self
+            .backends
+            .iter()
+            .filter(|b| b.healthy.load(Ordering::Relaxed))
+            .map(|b| (b, b.get_latency_stats().0))
+            .filter(|(_, mean)| *mean > 0.0)
+            .collect();
 
-        // Calculate global mean and std dev
-        let mut all_means: Vec<f64> = Vec::new();
-        for backend in &self.backends {
-            if backend.healthy.load(Ordering::Relaxed) {
-                let (mean, _) = backend.get_latency_stats();
-                if mean > 0.0 {
-                    all_means.push(mean);
-                }
-            }
-        }
-
-        if all_means.is_empty() {
-            return;
-        }
-
-        let global_mean: f64 = all_means.iter().sum::<f64>() / all_means.len() as f64;
-        let global_std_dev: f64 = if all_means.len() > 1 {
-            let variance: f64 = all_means
+        for (index, (backend, mean)) in measured.iter().enumerate() {
+            let others: Vec<f64> = measured
                 .iter()
-                .map(|&m| (m - global_mean).powi(2))
-                .sum::<f64>()
-                / (all_means.len() - 1) as f64;
-            variance.sqrt()
-        } else {
-            0.0
-        };
-
-        // Adjust weights based on latency
-        for backend in &self.backends {
-            if !backend.healthy.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            let (mean, _) = backend.get_latency_stats();
-            if mean <= 0.0 {
-                continue;
-            }
-
-            // Calculate z-score
-            let z_score = if global_std_dev > 0.0 {
-                (mean - global_mean) / global_std_dev
-            } else {
-                0.0
-            };
-
-            // Reduce weight for backends with high latency
-            let weight_factor = if z_score > sigma {
-                // Exponential decay for high-latency backends
-                (1.0 / (1.0 + (z_score - sigma))).max(0.1)
-            } else if z_score < -sigma {
-                // Slight boost for fast backends
-                1.2
-            } else {
-                1.0
-            };
-
-            let new_weight = ((backend.base_weight as f64) * weight_factor) as u32;
-            backend.effective_weight.store(new_weight.max(1), Ordering::Relaxed);
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, (_, mean))| *mean)
+                .collect();
+            let factor = latency_factor(*mean, &others, self.health_config.sigma_threshold);
+            let new_weight = (f64::from(backend.base_weight) * factor) as u32;
+            // A configured weight of 0 stays 0
+            let new_weight = new_weight.max(backend.base_weight.min(1));
+            backend.effective_weight.store(new_weight, Ordering::Relaxed);
         }
 
         // Update total weight cache
@@ -787,5 +818,25 @@ mod tests {
         // Zero length
         let zero_length = [0x16, 0x03, 0x01, 0x00, 0x00, 0x01];
         assert!(!looks_like_tls_client_hello(&zero_length));
+    }
+
+    #[test]
+    fn sniffing_waits_for_enough_bytes() {
+        assert_eq!(sniff_client_hello(&[0x16]), None);
+        assert_eq!(sniff_client_hello(&[0x16, 0x03, 0x01, 0x02, 0x00]), None);
+        assert_eq!(sniff_client_hello(&[0x16, 0x03, 0x01, 0x02, 0x00, 0x01]), Some(true));
+        assert_eq!(sniff_client_hello(&[0x16, 0x03, 0x01, 0x02, 0x00, 0x02]), Some(false));
+        assert_eq!(sniff_client_hello(b"G"), Some(false));
+        assert_eq!(sniff_client_hello(&[0x16, 0x41]), Some(false));
+    }
+
+    #[test]
+    fn slow_backends_are_found_in_small_groups() {
+        assert!(latency_factor(50_000.0, &[1_000.0], 2.0) < 0.2);
+        assert!(latency_factor(50_000.0, &[1_000.0, 1_100.0], 2.0) < 0.2);
+        assert_eq!(latency_factor(1_300.0, &[1_000.0, 1_100.0], 2.0), 1.0);
+        assert_eq!(latency_factor(120.0, &[60.0], 2.0), 1.0); // Noise
+        assert_eq!(latency_factor(50_000.0, &[], 2.0), 1.0);
+        assert_eq!(latency_factor(1_000.0, &[50_000.0, 51_000.0], 2.0), 1.2);
     }
 }

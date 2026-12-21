@@ -252,3 +252,20 @@ fn client_disconnect_mid_body_is_survivable() {
     }
     assert_eq!(get(port, "/after").status, 200);
 }
+
+#[test]
+fn header_rules_follow_scope_and_add_appends() {
+    let b = Backend::ok("x");
+    let (_p, port) = start(
+        &url(&b),
+        ", proxy.header.set: \"X-Set: pyx\", proxy.header.add: \"X-Add: pyx\", header.setifempty: \"X-Scope: path\"",
+        "header.setifempty: [\"X-Frame-Options: DENY\", \"X-Scope: global\"]\nheader.unset: Referrer-Policy\n",
+    );
+    let r = request(port, "GET", "/", &format!("localhost:{port}"), "X-Set: client\r\nX-Add: client\r\n", b"");
+    assert_eq!(r.header("x-frame-options"), Some("DENY"), "built-in default beats the user");
+    assert_eq!(r.header("referrer-policy"), None, "built-in default cannot be removed");
+    assert_eq!(r.header("x-scope"), Some("path"));
+    let sent = b.requests()[0].to_ascii_lowercase();
+    assert!(sent.contains("x-set: pyx") && !sent.contains("x-set: client"), "{sent}");
+    assert!(sent.contains("x-add: client") && sent.contains("x-add: pyx"), "{sent}");
+}

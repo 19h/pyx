@@ -1,43 +1,52 @@
-//! Connection limits shared by the TCP and QUIC listeners.
+//! Connection limits and shutdown state shared by the TCP and QUIC listeners.
 
 use lru::LruCache;
 use parking_lot::Mutex;
-use std::net::{IpAddr, Ipv6Addr};
+use std::future::Future;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-const MAX_CONNECTIONS: usize = 10_000;
-const MAX_CONNECTIONS_PER_IP: usize = 100;
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 10_000;
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: u32 = 100;
 /// Bounds the memory used for counters
 const MAX_TRACKED_IPS: usize = 100_000;
 
 /// For IPv6, count by /64 prefix, since one client usually controls all of it.
 fn client_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
+    match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let s = v6.segments();
             IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
         }
+        v4 => v4,
     }
 }
 
 pub struct ConnectionLimits {
+    max_total: u32,
+    /// 0 = unlimited
+    max_per_ip: u32,
     total: Arc<Semaphore>,
     per_ip: Mutex<LruCache<IpAddr, Arc<AtomicUsize>>>,
+    shutdown: watch::Sender<bool>,
 }
 
 /// Holds a connection's place in the limits until dropped.
 pub struct ConnectionGuard {
-    per_ip: Arc<AtomicUsize>,
+    per_ip: Option<Arc<AtomicUsize>>,
     _total: OwnedSemaphorePermit,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.per_ip.fetch_sub(1, Ordering::Relaxed);
+        if let Some(per_ip) = &self.per_ip {
+            per_ip.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -51,25 +60,78 @@ pub enum LimitReached {
 
 impl Default for ConnectionLimits {
     fn default() -> Self {
-        Self {
-            total: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            per_ip: Mutex::new(LruCache::new(NonZeroUsize::new(MAX_TRACKED_IPS).unwrap())),
-        }
+        Self::new(DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP)
     }
 }
 
 impl ConnectionLimits {
+    /// `max_per_ip` of 0 means unlimited.
+    pub fn new(max_total: u32, max_per_ip: u32) -> Self {
+        Self {
+            max_total,
+            max_per_ip,
+            total: Arc::new(Semaphore::new(max_total as usize)),
+            per_ip: Mutex::new(LruCache::new(NonZeroUsize::new(MAX_TRACKED_IPS).unwrap())),
+            shutdown: watch::Sender::new(false),
+        }
+    }
+
     pub fn acquire(&self, ip: IpAddr) -> Result<ConnectionGuard, LimitReached> {
-        let total = Arc::clone(&self.total)
-            .try_acquire_owned()
-            .map_err(|_| LimitReached::Total)?;
+        let mut guard = self.acquire_total()?;
+        if self.max_per_ip == 0 {
+            return Ok(guard);
+        }
         let per_ip = Arc::clone(self.per_ip.lock().get_or_insert(client_key(ip), Default::default));
         let previous = per_ip.fetch_add(1, Ordering::Relaxed);
-        let guard = ConnectionGuard { per_ip, _total: total };
-        if previous >= MAX_CONNECTIONS_PER_IP {
+        guard.per_ip = Some(per_ip);
+        if previous >= self.max_per_ip as usize {
             return Err(LimitReached::PerIp);
         }
         Ok(guard)
+    }
+
+    /// Only count towards the total, for services where one client may open many connections
+    pub fn acquire_total(&self) -> Result<ConnectionGuard, LimitReached> {
+        let total = Arc::clone(&self.total)
+            .try_acquire_owned()
+            .map_err(|_| LimitReached::Total)?;
+        Ok(ConnectionGuard { per_ip: None, _total: total })
+    }
+
+    /// Tell all listeners to stop and all connections to finish
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// Completes once shutdown has begun
+    pub fn shutdown(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut receiver = self.shutdown.subscribe();
+        async move {
+            // Fails only if the server is gone, which means the same
+            let _ = receiver.wait_for(|begun| *begun).await;
+        }
+    }
+
+    /// Completes once no connection is left. Only useful after listeners have stopped.
+    pub async fn drained(&self) {
+        let _ = self.total.acquire_many(self.max_total).await;
+    }
+}
+
+/// Accept a connection, waiting between failed attempts
+pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    loop {
+        match listener.accept().await {
+            Ok(connection) => return connection,
+            // Concerns only the one connection
+            Err(e) if matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted) => {}
+            Err(e) => {
+                // Usually out of file descriptors; retrying at once would keep a core busy.
+                tracing::warn!("Accept error: {}", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
@@ -81,7 +143,7 @@ mod tests {
     fn counts_per_client_and_releases() {
         let limits = ConnectionLimits::default();
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        let mut held: Vec<_> = (0..MAX_CONNECTIONS_PER_IP)
+        let mut held: Vec<_> = (0..DEFAULT_MAX_CONNECTIONS_PER_IP)
             .map(|i| limits.acquire(ip(&format!("2001:db8::{i:x}"))).unwrap())
             .collect();
         assert_eq!(limits.acquire(ip("2001:db8::ffff")).err(), Some(LimitReached::PerIp));
@@ -90,6 +152,20 @@ mod tests {
         held.pop();
         assert!(limits.acquire(ip("2001:db8::ffff")).is_ok());
         drop(held);
-        assert_eq!(limits.total.available_permits(), MAX_CONNECTIONS);
+        assert_eq!(limits.total.available_permits(), DEFAULT_MAX_CONNECTIONS as usize);
+    }
+
+    #[test]
+    fn configured_limits() {
+        let ip = "192.0.2.1".parse().unwrap();
+        let limits = ConnectionLimits::new(2, 0);
+        let _held = [limits.acquire(ip).unwrap(), limits.acquire(ip).unwrap()];
+        assert_eq!(limits.acquire(ip).err(), Some(LimitReached::Total));
+        // An IPv4 client is the same client on an IPv6 socket.
+        let limits = ConnectionLimits::new(5, 1);
+        let _held = limits.acquire(ip).unwrap();
+        let mapped = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(limits.acquire(mapped).err(), Some(LimitReached::PerIp));
+        assert!(limits.acquire_total().is_ok());
     }
 }

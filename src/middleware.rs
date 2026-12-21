@@ -89,8 +89,8 @@ pub fn apply_response_headers<B>(response: &mut Response<B>, rules: &HeaderRules
         }
     }
 
-    // Apply set-if-empty
-    for (name, value) in &rules.set_if_empty {
+    // Apply set-if-empty. Rules of narrower scopes come later and win.
+    for (name, value) in rules.set_if_empty.iter().rev() {
         if let (Ok(header_name), Ok(header_value)) =
             (HeaderName::from_str(name), HeaderValue::from_str(value))
         {
@@ -174,8 +174,8 @@ pub fn apply_request_headers(headers: &mut HeaderMap, rules: &HeaderRules) {
         }
     }
 
-    // Apply set-if-empty
-    for (name, value) in &rules.set_if_empty {
+    // Apply set-if-empty. Rules of narrower scopes come later and win.
+    for (name, value) in rules.set_if_empty.iter().rev() {
         if let (Ok(header_name), Ok(header_value)) =
             (HeaderName::from_str(name), HeaderValue::from_str(value))
         {
@@ -185,21 +185,21 @@ pub fn apply_request_headers(headers: &mut HeaderMap, rules: &HeaderRules) {
         }
     }
 
-    // Apply merges
-    for (name, value) in &rules.merge {
-        if let (Ok(header_name), Ok(header_value)) =
-            (HeaderName::from_str(name), HeaderValue::from_str(value))
-        {
-            headers.append(header_name, header_value);
-        }
-    }
-
     // Apply sets
     for (name, value) in &rules.set {
         if let (Ok(header_name), Ok(header_value)) =
             (HeaderName::from_str(name), HeaderValue::from_str(value))
         {
             headers.insert(header_name, header_value);
+        }
+    }
+
+    // Apply merges last, so that they add to the values just set
+    for (name, value) in &rules.merge {
+        if let (Ok(header_name), Ok(header_value)) =
+            (HeaderName::from_str(name), HeaderValue::from_str(value))
+        {
+            headers.append(header_name, header_value);
         }
     }
 }

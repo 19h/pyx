@@ -3,7 +3,7 @@
 //! This module provides HTTP/3 support via QUIC transport, enabling
 //! low-latency connections with built-in multiplexing and encryption.
 
-use crate::config::{Http3Config, ResolvedConfig, RouteAction};
+use crate::config::{Http3Config, ResolvedConfig, RouteAction, TlsListenerConfig};
 use crate::limits::ConnectionLimits;
 use crate::middleware::{
     apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
@@ -94,9 +94,10 @@ impl Http3Server {
 
         let mut endpoints = Vec::new();
         for listener in &self.config.listeners {
-            if listener.tls_config.is_some() {
+            if let Some(tls_config) = &listener.tls_config {
+                let server_config = self.build_quic_server_config(tls_config)?;
                 let endpoint =
-                    quinn::Endpoint::server(self.build_quic_server_config()?, listener.addr)
+                    quinn::Endpoint::server(server_config, listener.addr)
                         .map_err(|e| {
                             anyhow::anyhow!("cannot listen on {} (UDP): {}", listener.addr, e)
                         })?;
@@ -116,7 +117,17 @@ impl Http3Server {
 
     /// Accept connections on a QUIC endpoint
     async fn serve(self: Arc<Self>, addr: SocketAddr, endpoint: quinn::Endpoint) {
-        while let Some(incoming) = endpoint.accept().await {
+        let shutdown = self.limits.shutdown();
+        tokio::pin!(shutdown);
+        loop {
+            let incoming = tokio::select! {
+                incoming = endpoint.accept() => incoming,
+                _ = &mut shutdown => {
+                    endpoint.set_server_config(None);
+                    return endpoint.wait_idle().await;
+                }
+            };
+            let Some(incoming) = incoming else { return };
             let peer_addr = incoming.remote_address();
             let guard = match self.limits.acquire(peer_addr.ip()) {
                 Ok(guard) => guard,
@@ -151,8 +162,11 @@ impl Http3Server {
     }
 
     /// Build QUIC server configuration
-    fn build_quic_server_config(&self) -> anyhow::Result<quinn::ServerConfig> {
-        let server_crypto = self.tls_manager.build_server_config_http3()?;
+    fn build_quic_server_config(
+        &self,
+        tls_config: &TlsListenerConfig,
+    ) -> anyhow::Result<quinn::ServerConfig> {
+        let server_crypto = self.tls_manager.build_server_config(tls_config, &[ALPN_H3])?;
 
         // Convert to QUIC config
         let quic_server_config = QuicServerConfig::try_from(server_crypto)
@@ -199,9 +213,28 @@ impl Http3Server {
                 .build(h3_quinn::Connection::new(connection))
                 .await?;
 
+        // Dropping the set cancels what is still running when the connection breaks
+        let mut requests = tokio::task::JoinSet::new();
+        let shutdown = self.limits.shutdown();
+        tokio::pin!(shutdown);
+        let mut stopping = false;
+
         // Accept requests
         loop {
-            match h3_conn.accept().await {
+            let accepted = tokio::select! {
+                accepted = h3_conn.accept() => accepted,
+                Some(_) = requests.join_next() => continue,
+                _ = &mut shutdown, if !stopping => {
+                    stopping = true;
+                    h3_conn.shutdown(0).await?;
+                    continue;
+                }
+                // Leaves time for the last response to arrive
+                _ = tokio::time::sleep(Duration::from_secs(1)), if stopping && requests.is_empty() => {
+                    return Ok(());
+                }
+            };
+            match accepted {
                 Ok(Some(resolver)) => {
                     self.stats.requests.fetch_add(1, Ordering::Relaxed);
 
@@ -211,7 +244,7 @@ impl Http3Server {
                     let proxy = Arc::clone(&self.proxy);
                     let config = Arc::clone(&self.config);
 
-                    tokio::spawn(async move {
+                    requests.spawn(async move {
                         match resolver.resolve_request().await {
                             Ok((request, stream)) => {
                                 let handled = handle_request(
@@ -236,12 +269,14 @@ impl Http3Server {
                     break;
                 }
                 Err(e) => {
-                    warn!("HTTP/3 connection error: {}", e);
-                    break;
+                    // Also how idle connections end
+                    debug!("HTTP/3 connection ended: {}", e);
+                    return Ok(());
                 }
             }
         }
 
+        while requests.join_next().await.is_some() {}
         Ok(())
     }
 }
@@ -669,7 +704,8 @@ mod tests {
                 stream_receive_window: 1024 * 1024,
                 connection_receive_window: 2 * 1024 * 1024,
             },
-            sni_fallback: false,
+            max_connections: 100,
+            max_connections_per_ip: 0,
         }
     }
 

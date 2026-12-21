@@ -63,22 +63,34 @@ pub struct Pyx {
 impl Pyx {
     /// Start pyx with `yaml` and wait until every port in `ports` accepts connections.
     pub fn start(yaml: &str, ports: &[u16]) -> Self {
-        let mut pyx = Self::spawn(yaml);
+        Self::spawn(yaml).wait_ready(ports)
+    }
+
+    pub fn wait_ready(mut self, ports: &[u16]) -> Self {
         let deadline = Instant::now() + IO_TIMEOUT;
         for &port in ports {
             while TcpStream::connect(("127.0.0.1", port)).is_err() {
-                if let Some(status) = pyx.child.try_wait().unwrap() {
-                    panic!("pyx exited early with {status}\n{}", pyx.logs());
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    panic!("pyx exited early with {status}\n{}", self.logs());
                 }
-                assert!(Instant::now() < deadline, "port {port} never opened\n{}", pyx.logs());
+                assert!(Instant::now() < deadline, "port {port} never opened\n{}", self.logs());
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        pyx
+        self
+    }
+
+    pub fn terminate(&self) {
+        let pid = self.pid().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
     }
 
     /// Start pyx without waiting for it to listen.
     pub fn spawn(yaml: &str) -> Self {
+        Self::spawn_with(yaml, &[])
+    }
+
+    pub fn spawn_with(yaml: &str, env: &[(&str, &Path)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("pyx.yaml");
         std::fs::write(&config, yaml).unwrap();
@@ -87,6 +99,7 @@ impl Pyx {
         let child = Command::new(bin())
             .args(["--log-level", "debug", "--workers", "2", "--config"])
             .arg(&config)
+            .envs(env.iter().copied())
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
@@ -359,4 +372,58 @@ pub fn cert(dir: &Path, stem: &str, names: &[&str]) -> (PathBuf, PathBuf, Vec<u8
 
 pub fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// TLS client settings that accept any certificate
+pub fn trusting_client(versions: &[&'static rustls::SupportedProtocolVersion]) -> rustls::ClientConfig {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+
+    #[derive(Debug)]
+    struct TrustAll(Arc<rustls::crypto::CryptoProvider>);
+    impl ServerCertVerifier for TrustAll {
+        fn verify_server_cert(
+            &self, _: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self, _: &[u8], _: &CertificateDer, _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self, _: &[u8], _: &CertificateDer, _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    let provider = pyx::tls::crypto_provider();
+    rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TrustAll(provider)))
+        .with_no_client_auth()
+}
+
+/// Do a TLS handshake and return the server's certificate. An IP address as `name` sends no SNI.
+pub fn served_cert(
+    port: u16,
+    name: &str,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<Vec<u8>, String> {
+    let name = rustls::pki_types::ServerName::try_from(name.to_string()).unwrap();
+    let mut tls = rustls::ClientConnection::new(Arc::new(trusting_client(versions)), name).unwrap();
+    let mut tcp = TcpStream::connect(addr(port)).unwrap();
+    tcp.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    while tls.is_handshaking() {
+        tls.complete_io(&mut tcp).map_err(|e| e.to_string())?;
+    }
+    Ok(tls.peer_certificates().unwrap()[0].to_vec())
 }

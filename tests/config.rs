@@ -31,6 +31,12 @@ fn mistakes_are_reported() {
         (host(ok, "{status: ON, expires: soon}"), "invalid expires"),
         (host(ok, status).replace("\"/\"", "\"private\""), "path must start with /"),
         (host(ok, status).replace("\"/\"", "\"/a/../b\""), "path must start with /"),
+        (host(ok, "{status: ON, header.set: NoColon}"), "invalid header"),
+        (host(ok, "{status: ON, header.unset: \"a b\"}"), "invalid header name"),
+        (host(ok, "{proxy.reverse.url: \"http://x\", proxy.header.add: \"a b: c\"}"), "invalid header"),
+        (host(ok, "{basic-auth: {users: {a: b}}}"), "basic-auth has no effect"),
+        (host("{port: 443, ssl: {certificate-file: c, key-file: k, minimum-version: TLSv9}}", status), "minimum-version"),
+        (global("max-connections: 0"), "max-connections"),
         (tcp("[]"), "no backends"),
         (tcp("[{host: \"\", port: 1}]"), "invalid backend"),
         (tcp("[{host: a, port: 1, weight: 4294967295}, {host: b, port: 1}]"), "weights"),
@@ -59,7 +65,7 @@ fn hosts_sharing_an_address_must_agree() {
     }
     assert_eq!(resolve(&two(tls, tls)).unwrap().listeners.len(), 1);
     // Settings of later hosts count too.
-    assert!(resolve(&two(tls, fallback)).unwrap().sni_fallback);
+    assert!(resolve(&two(tls, fallback)).unwrap().listeners[0].tls_config.as_ref().unwrap().fallback_host.is_some());
     assert!(resolve(&two(tls, ", ssl: {}")).unwrap_err().contains("b.test"));
 }
 
@@ -89,4 +95,35 @@ fn readme_examples_load() {
         }
     }
     assert!(checked > 0);
+}
+
+#[test]
+fn settings_without_effect_are_reported() {
+    let warnings = |yaml: &str| Config::parse(yaml).unwrap().1;
+    let ok = host("{port: 80}", "{status: ON}");
+    assert_eq!(warnings(&ok), Vec::<String>::new());
+    assert_eq!(warnings("access-log: /dev/null\nuser: null\n"), Vec::<String>::new());
+    for (yaml, want) in [
+        (format!("file.send-gzipp: ON\n{ok}"), "unknown setting file.send-gzipp"),
+        (host("{port: 80, hots: x}", "{status: ON}"), "unknown setting hosts.a.test:80.listen.hots"),
+        (host("{port: 80}", "{status: ON, expire: 1}"), "unknown setting hosts.a.test:80.paths./.expire"),
+        (format!("compress: ON\n{ok}"), "compress is not supported"),
+        (format!("access-log: /var/log/x\n{ok}"), "access-log is not supported"),
+        (host("{port: 80}", "{}"), "a.test:80/: path does nothing"),
+        (host("{port: 443, ssl: {dh-file: x}}", "{status: ON}"), "ssl.dh-file"),
+    ] {
+        let found = warnings(&yaml);
+        assert!(found.len() == 1 && found[0].contains(want), "{found:?} for\n{yaml}");
+    }
+}
+
+#[test]
+fn yaml_merge_keys_work() {
+    let yaml = "x-tls: &tls {port: 443, ssl: {certificate-file: c, key-file: k}}\nhosts:\n  \"a.test:443\":\n    \
+                listen: {<<: *tls, host: 127.0.0.1}\n    paths: {\"/\": {status: ON}}\n";
+    let (config, warnings) = Config::parse(yaml).unwrap();
+    assert_eq!(warnings, Vec::<String>::new());
+    let listener = &config.resolve().unwrap().listeners[0];
+    assert_eq!(listener.addr.to_string(), "127.0.0.1:443");
+    assert!(listener.tls_config.is_some());
 }

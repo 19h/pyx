@@ -6,7 +6,7 @@ use crate::tls::TlsManager;
 use dashmap::DashMap;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
-    NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,12 +17,34 @@ use tracing::{error, info, warn};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 const ACCOUNT_FILE: &str = "account.json";
+/// Doubles with each failure. Let's Encrypt allows five failures per host and hour.
+const FIRST_RETRY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone)]
 struct AcmeDomain {
     hostname: String,
     cert_path: PathBuf,
     key_path: PathBuf,
+}
+
+/// Where a certificate on disk comes from
+#[derive(Debug, PartialEq, Eq)]
+enum Origin {
+    /// Issued to pyx by the configured CA
+    Ours,
+    /// Issued to pyx by another CA, such as the staging environment
+    OtherCa,
+    /// Put there by someone else
+    Foreign,
+}
+
+impl AcmeDomain {
+    /// Records which CA the certificate file came from
+    fn marker_path(&self) -> PathBuf {
+        let mut path = self.cert_path.clone().into_os_string();
+        path.push(".acme");
+        path.into()
+    }
 }
 
 /// Runtime ACME manager shared with request handling for HTTP-01 responses.
@@ -61,6 +83,10 @@ impl AcmeManager {
                 .key_file
                 .unwrap_or_else(|| domain_dir.join("privkey.pem"));
 
+            // One certificate serves all ports of a host
+            if domains.iter().any(|d: &AcmeDomain| d.cert_path == cert_path) {
+                continue;
+            }
             domains.push(AcmeDomain {
                 hostname,
                 cert_path,
@@ -115,43 +141,73 @@ impl AcmeManager {
                 return;
             }
 
-            self.renew_due_certificates().await;
-
             let interval = Duration::from_secs(self.config.check_interval_seconds.max(60));
+            let mut retry = FIRST_RETRY;
             loop {
-                sleep(interval).await;
-                self.renew_due_certificates().await;
+                if self.renew_due_certificates().await {
+                    retry = FIRST_RETRY;
+                    sleep(interval).await;
+                } else {
+                    let delay = retry.min(interval);
+                    info!("Trying Let's Encrypt again in {} s", delay.as_secs());
+                    sleep(delay).await;
+                    retry = retry.saturating_mul(2);
+                }
             }
         });
     }
 
-    async fn renew_due_certificates(&self) {
+    /// Returns whether all certificates are in order.
+    async fn renew_due_certificates(&self) -> bool {
+        let due: Vec<_> = self.domains.iter().filter(|d| self.needs_renewal(d)).collect();
+        if due.is_empty() {
+            return true;
+        }
+
         let account = match self.load_or_create_account().await {
             Ok(account) => account,
             Err(err) => {
                 error!("Let's Encrypt account setup failed: {}", err);
-                return;
+                return false;
             }
         };
 
-        for domain in &self.domains {
-            if !self.needs_renewal(domain) {
-                continue;
-            }
-
+        let mut complete = true;
+        for domain in due {
             match self.obtain_certificate(&account, domain).await {
                 Ok(()) => info!("Let's Encrypt certificate ready for {}", domain.hostname),
-                Err(err) => warn!(
-                    "Let's Encrypt certificate provisioning failed for {}: {}",
-                    domain.hostname, err
-                ),
+                Err(err) => {
+                    complete = false;
+                    warn!(
+                        "Let's Encrypt certificate provisioning failed for {}: {}",
+                        domain.hostname, err
+                    );
+                }
             }
+        }
+        complete
+    }
+
+    /// Account file for the configured CA. An account is only valid at the CA that created it.
+    fn account_path(&self) -> PathBuf {
+        let default = self.config.cache_dir.join(ACCOUNT_FILE);
+        let directory = self.directory_url();
+        let stored = fs::read(&default)
+            .ok()
+            .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+            .and_then(|json| Some(json.get("directory")?.as_str()?.to_string()));
+        match stored {
+            Some(stored) if stored != directory => self
+                .config
+                .cache_dir
+                .join(format!("account-{}.json", sanitize_domain(&directory))),
+            _ => default,
         }
     }
 
     async fn load_or_create_account(&self) -> anyhow::Result<Account> {
         fs::create_dir_all(&self.config.cache_dir)?;
-        let account_path = self.config.cache_dir.join(ACCOUNT_FILE);
+        let account_path = self.account_path();
 
         if account_path.exists() {
             // Older versions created this file with default permissions.
@@ -196,6 +252,41 @@ impl AcmeManager {
         let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
 
         let mut active_tokens = Vec::new();
+        let status = self.complete_challenges(&mut order, &mut active_tokens).await;
+        for token in &active_tokens {
+            self.challenges.remove(token);
+        }
+        let status = status?;
+        if status != OrderStatus::Ready {
+            anyhow::bail!("unexpected order status: {:?}", status);
+        }
+
+        let private_key_pem = order.finalize().await?;
+        let cert_chain_pem = order.poll_certificate(&RetryPolicy::default()).await?;
+
+        if let Some(parent) = domain.cert_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = domain.key_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        // First, so that a crash in between cannot make the certificate look foreign
+        fs::write(domain.marker_path(), self.directory_url())?;
+        write_private(&domain.key_path, private_key_pem.as_bytes())?;
+        write_private(&domain.cert_path, cert_chain_pem.as_bytes())?;
+        self.tls_manager
+            .load_cert_pem(&domain.hostname, &cert_chain_pem, &private_key_pem)?;
+
+        Ok(())
+    }
+
+    /// Answer the challenges of an order and wait for the CA to check them
+    async fn complete_challenges(
+        &self,
+        order: &mut Order,
+        active_tokens: &mut Vec<String>,
+    ) -> anyhow::Result<OrderStatus> {
         let mut authorizations = order.authorizations();
         while let Some(result) = authorizations.next().await {
             let mut authz = result?;
@@ -215,37 +306,46 @@ impl AcmeManager {
 
             challenge.set_ready().await?;
         }
+        Ok(order.poll_ready(&RetryPolicy::default()).await?)
+    }
 
-        let status = order.poll_ready(&RetryPolicy::default()).await;
-        for token in &active_tokens {
-            self.challenges.remove(token);
+    fn origin(&self, domain: &AcmeDomain) -> anyhow::Result<Origin> {
+        let directory = self.directory_url();
+        if let Ok(marker) = fs::read_to_string(domain.marker_path()) {
+            return Ok(if marker.trim() == directory { Origin::Ours } else { Origin::OtherCa });
         }
-        let status = status?;
-        if status != OrderStatus::Ready {
-            anyhow::bail!("unexpected order status: {:?}", status);
-        }
-
-        let private_key_pem = order.finalize().await?;
-        let cert_chain_pem = order.poll_certificate(&RetryPolicy::default()).await?;
-
-        if let Some(parent) = domain.cert_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Some(parent) = domain.key_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        write_private(&domain.key_path, private_key_pem.as_bytes())?;
-        write_private(&domain.cert_path, cert_chain_pem.as_bytes())?;
-        self.tls_manager
-            .load_cert_pem(&domain.hostname, &cert_chain_pem, &private_key_pem)?;
-
-        Ok(())
+        // Older versions left no marker
+        let issuer = with_certificate(&domain.cert_path, |cert| cert.issuer().to_string())?;
+        let staging = directory == LetsEncrypt::Staging.url();
+        Ok(if !issuer.contains("Let's Encrypt") {
+            Origin::Foreign
+        } else if issuer.contains("STAGING") == staging {
+            Origin::Ours
+        } else {
+            Origin::OtherCa
+        })
     }
 
     fn needs_renewal(&self, domain: &AcmeDomain) -> bool {
         if !domain.cert_path.exists() || !domain.key_path.exists() {
             return true;
+        }
+
+        // Files in the cache directory always belong to pyx
+        let own_file = domain.cert_path.starts_with(&self.config.cache_dir);
+        match self.origin(domain) {
+            Ok(Origin::Ours) => {}
+            Ok(Origin::OtherCa) => return true,
+            Ok(Origin::Foreign) if own_file => {}
+            Err(_) if own_file => return true,
+            Ok(Origin::Foreign) | Err(_) => {
+                warn!(
+                    "{:?} was not issued by Let's Encrypt and will not be replaced; \
+                     delete it to get a certificate for {}",
+                    domain.cert_path, domain.hostname
+                );
+                return false;
+            }
         }
 
         match certificate_not_after(&domain.cert_path) {
@@ -311,11 +411,15 @@ fn restrict_permissions(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn certificate_not_after(path: &Path) -> anyhow::Result<SystemTime> {
+fn with_certificate<T>(path: &Path, f: impl FnOnce(&X509Certificate) -> T) -> anyhow::Result<T> {
     let certs = crate::tls::parse_certs(&fs::read(path)?)?;
     let (_, parsed) = X509Certificate::from_der(certs[0].as_ref())
         .map_err(|err| anyhow::anyhow!("failed to parse certificate: {}", err))?;
-    let ts = parsed.validity().not_after.timestamp();
+    Ok(f(&parsed))
+}
+
+fn certificate_not_after(path: &Path) -> anyhow::Result<SystemTime> {
+    let ts = with_certificate(path, |cert| cert.validity().not_after.timestamp())?;
     if ts < 0 {
         anyhow::bail!("certificate expiry is before UNIX epoch");
     }

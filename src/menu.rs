@@ -4,7 +4,7 @@ use crate::config::{
     BackendConfig, BasicAuthConfig, Config, HeaderValue, HealthConfig, HostConfig, ListenConfig,
     ListenerType, OnOff, PathConfig, SslConfig, SslSessionResumption, TcpTlsConfig,
 };
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -20,7 +20,7 @@ use ratatui::widgets::{
     ScrollbarState, Wrap,
 };
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ItemKind {
@@ -70,6 +70,8 @@ enum FieldId {
     GlobalFileSendGzip,
     GlobalCompress,
     GlobalLimitRequestBody,
+    GlobalMaxConnections,
+    GlobalMaxConnectionsPerIp,
     GlobalHttp2Casper,
     GlobalHttp2Enabled,
     GlobalHttp2IdleTimeout,
@@ -185,6 +187,8 @@ pub struct MenuApp {
     scroll: usize,
     mode: Mode,
     dirty: bool,
+    /// The user has been told that the configuration is invalid
+    save_invalid: bool,
     status: String,
 }
 
@@ -194,14 +198,16 @@ pub fn run_menu(path: PathBuf) -> anyhow::Result<()> {
         anyhow::bail!("pyx menu requires an interactive terminal");
     }
 
-    let mut terminal = TerminalGuard::enter()?;
+    // First, because it can print warnings
     let mut app = MenuApp::load(path)?;
+    let mut terminal = TerminalGuard::enter()?;
 
     loop {
         terminal.draw(|frame| draw(frame, &mut app))?;
 
         if let Event::Key(key) = event::read()? {
-            if app.handle_key(key)? {
+            // Some terminals also report key releases
+            if key.kind != KeyEventKind::Release && app.handle_key(key)? {
                 break;
             }
         }
@@ -257,6 +263,7 @@ impl MenuApp {
             scroll: 0,
             mode: Mode::Normal,
             dirty: false,
+            save_invalid: false,
             status: "Use arrows to move, Enter to edit, Space to toggle, a to add, d to delete, Ctrl-S to save, q to quit.".to_string(),
         };
         app.rebuild();
@@ -288,9 +295,14 @@ impl MenuApp {
                 KeyCode::Enter => {
                     let target = target.clone();
                     let value = value.clone();
-                    self.apply_edit(target, value);
-                    self.mode = Mode::Normal;
-                    self.rebuild();
+                    match self.apply_edit(target, value) {
+                        Ok(()) => {
+                            self.mode = Mode::Normal;
+                            self.rebuild();
+                        }
+                        // Stay in the editor, so that the text can be corrected
+                        Err(message) => self.status = message,
+                    }
                     Ok(false)
                 }
                 KeyCode::Backspace => {
@@ -316,7 +328,7 @@ impl MenuApp {
 
     fn handle_normal_key(&mut self, key: KeyEvent) -> anyhow::Result<bool> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-            self.save()?;
+            self.save();
             return Ok(false);
         }
 
@@ -598,28 +610,55 @@ impl MenuApp {
         }
     }
 
-    fn save(&mut self) -> anyhow::Result<()> {
-        if let Some(parent) = self.config_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+    /// Never fails, so that a full disk or a missing permission does not cost the edits.
+    fn save(&mut self) {
+        let yaml = match serialize_config(&self.config) {
+            Ok(yaml) => yaml,
+            Err(e) => {
+                self.status = format!("NOT saved: {e}");
+                return;
+            }
+        };
+        let checked = Config::parse(&yaml).and_then(|(config, _)| config.resolve());
+        if let (Err(e), false) = (&checked, self.save_invalid) {
+            self.save_invalid = true;
+            self.status = format!("NOT saved, pyx would refuse it: {e}. Ctrl-S again saves anyway.");
+            return;
+        }
+        match write_config(&self.config_path, yaml.as_bytes()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.save_invalid = false;
+                self.status = match checked {
+                    Ok(_) => format!("Saved {}", self.config_path.display()),
+                    Err(e) => format!("Saved {}, but it is invalid: {e}", self.config_path.display()),
+                };
+            }
+            Err(e) => {
+                self.status = format!("NOT saved to {}: {e}", self.config_path.display());
             }
         }
-        let yaml = serialize_config(&self.config)?;
-        std::fs::write(&self.config_path, yaml)?;
-        self.dirty = false;
-        self.status = format!("Saved {}", self.config_path.display());
-        Ok(())
     }
 
     fn mark_dirty(&mut self, status: impl Into<String>) {
         self.dirty = true;
+        self.save_invalid = false;
         self.status = status.into();
     }
 
-    fn apply_edit(&mut self, target: EditTarget, value: String) {
-        let value = value.trim().to_string();
+    /// Fails with a message for the user, leaving the setting unchanged.
+    fn apply_edit(&mut self, target: EditTarget, value: String) -> Result<(), String> {
+        let value = match target {
+            // Spaces can belong to a password
+            EditTarget::Field(
+                FieldId::GlobalBasicAuthUsers
+                | FieldId::HostBasicAuthUsers(_)
+                | FieldId::PathBasicAuthUsers(..),
+            ) => value,
+            _ => value.trim().to_string(),
+        };
         match target {
-            EditTarget::Field(field) => self.set_field(field, value),
+            EditTarget::Field(field) => return self.set_field(field, value),
             EditTarget::AddHost => {
                 if !value.is_empty() {
                     self.config
@@ -631,6 +670,9 @@ impl MenuApp {
             }
             EditTarget::RenameHost(old) => {
                 if !value.is_empty() && value != old {
+                    if self.config.hosts.contains_key(&value) {
+                        return Err(format!("Host {value} already exists."));
+                    }
                     if let Some(host) = self.config.hosts.shift_remove(&old) {
                         self.config.hosts.insert(value.clone(), host);
                         self.mark_dirty(format!("Renamed host to {value}."));
@@ -649,6 +691,9 @@ impl MenuApp {
             EditTarget::RenamePath(host, old) => {
                 if !value.is_empty() && value != old {
                     let host_cfg = ensure_host(&mut self.config, &host);
+                    if host_cfg.paths.contains_key(&value) {
+                        return Err(format!("Path {value} already exists."));
+                    }
                     if let Some(path_cfg) = host_cfg.paths.shift_remove(&old) {
                         host_cfg.paths.insert(value.clone(), path_cfg);
                         self.mark_dirty(format!("Renamed path to {value}."));
@@ -656,12 +701,9 @@ impl MenuApp {
                 }
             }
             EditTarget::AddBackend(host) => {
-                if let Some(backend) = parse_backend(&value) {
-                    ensure_host(&mut self.config, &host).backends.push(backend);
-                    self.mark_dirty("Backend added.");
-                } else {
-                    self.status = "Backend must be host:port.".to_string();
-                }
+                let backend = parse_backend(&value).ok_or("Backend must be host:port.")?;
+                ensure_host(&mut self.config, &host).backends.push(backend);
+                self.mark_dirty("Backend added.");
             }
             EditTarget::AddContact => {
                 if !value.is_empty() {
@@ -692,6 +734,7 @@ impl MenuApp {
                 }
             }
         }
+        Ok(())
     }
 
     fn is_bool_field(&self, field: &FieldId) -> bool {
@@ -787,6 +830,8 @@ impl MenuApp {
             FieldId::GlobalFileSendGzip => onoff(self.config.file_send_gzip),
             FieldId::GlobalCompress => onoff(self.config.compress),
             FieldId::GlobalLimitRequestBody => self.config.limit_request_body.to_string(),
+            FieldId::GlobalMaxConnections => self.config.max_connections.to_string(),
+            FieldId::GlobalMaxConnectionsPerIp => self.config.max_connections_per_ip.to_string(),
             FieldId::GlobalHttp2Casper => onoff(self.config.http2_casper),
             FieldId::GlobalHttp2Enabled => onoff(self.config.http2_enabled),
             FieldId::GlobalHttp2IdleTimeout => self.config.http2_idle_timeout.to_string(),
@@ -995,7 +1040,7 @@ impl MenuApp {
         }
     }
 
-    fn set_field(&mut self, field: FieldId, value: String) {
+    fn set_field(&mut self, field: FieldId, value: String) -> Result<(), String> {
         match field {
             FieldId::GlobalUser => self.config.user = none_if_empty(value),
             FieldId::GlobalAccessLog => self.config.access_log = PathBuf::from(value),
@@ -1003,40 +1048,44 @@ impl MenuApp {
             FieldId::GlobalPidFile => {
                 self.config.pid_file = none_if_empty(value).map(PathBuf::from)
             }
-            FieldId::GlobalNumThreads => set_parse(value, &mut self.config.num_threads),
+            FieldId::GlobalNumThreads => set_parse(value, &mut self.config.num_threads)?,
             FieldId::GlobalLimitRequestBody => {
-                set_parse(value, &mut self.config.limit_request_body)
+                set_parse(value, &mut self.config.limit_request_body)?
+            }
+            FieldId::GlobalMaxConnections => set_parse(value, &mut self.config.max_connections)?,
+            FieldId::GlobalMaxConnectionsPerIp => {
+                set_parse(value, &mut self.config.max_connections_per_ip)?
             }
             FieldId::GlobalHttp2IdleTimeout => {
-                set_parse(value, &mut self.config.http2_idle_timeout)
+                set_parse(value, &mut self.config.http2_idle_timeout)?
             }
             FieldId::GlobalHttp2MaxConcurrentStreams => {
-                set_parse(value, &mut self.config.http2_max_concurrent_streams)
+                set_parse(value, &mut self.config.http2_max_concurrent_streams)?
             }
             FieldId::GlobalHttp2InitialStreamWindow => {
-                set_parse(value, &mut self.config.http2_initial_stream_window)
+                set_parse(value, &mut self.config.http2_initial_stream_window)?
             }
             FieldId::GlobalHttp2InitialConnectionWindow => {
-                set_parse(value, &mut self.config.http2_initial_connection_window)
+                set_parse(value, &mut self.config.http2_initial_connection_window)?
             }
             FieldId::GlobalHttp2MaxFrameSize => {
-                set_parse(value, &mut self.config.http2_max_frame_size)
+                set_parse(value, &mut self.config.http2_max_frame_size)?
             }
             FieldId::GlobalHttp3MaxConcurrentStreams => {
-                set_parse(value, &mut self.config.http3_max_concurrent_streams)
+                set_parse(value, &mut self.config.http3_max_concurrent_streams)?
             }
             FieldId::GlobalHttp3IdleTimeout => {
-                set_parse(value, &mut self.config.http3_idle_timeout)
+                set_parse(value, &mut self.config.http3_idle_timeout)?
             }
             FieldId::GlobalHttp3StreamReceiveWindow => {
-                set_parse(value, &mut self.config.http3_stream_receive_window)
+                set_parse(value, &mut self.config.http3_stream_receive_window)?
             }
             FieldId::GlobalHttp3ConnectionReceiveWindow => {
-                set_parse(value, &mut self.config.http3_connection_receive_window)
+                set_parse(value, &mut self.config.http3_connection_receive_window)?
             }
-            FieldId::GlobalProxyTimeoutIo => set_parse(value, &mut self.config.proxy_timeout_io),
+            FieldId::GlobalProxyTimeoutIo => set_parse(value, &mut self.config.proxy_timeout_io)?,
             FieldId::GlobalProxyTimeoutKeepalive => {
-                set_parse(value, &mut self.config.proxy_timeout_keepalive)
+                set_parse(value, &mut self.config.proxy_timeout_keepalive)?
             }
             FieldId::GlobalSslSessionResumptionMode => {
                 self.config.ssl_session_resumption =
@@ -1049,21 +1098,19 @@ impl MenuApp {
                 } else {
                     match serde_yaml::from_str::<serde_yaml::Value>(trimmed) {
                         Ok(value) => self.config.listen = Some(value),
-                        Err(error) => {
-                            self.status = format!("Invalid YAML for listen: {error}");
-                            return;
-                        }
+                        Err(error) => return Err(format!("Invalid YAML for listen: {error}")),
                     }
                 }
             }
             FieldId::GlobalBasicAuthEnabled => {
-                set_optional_basic_auth_enabled(&mut self.config.basic_auth, value);
+                set_optional_basic_auth_enabled(&mut self.config.basic_auth, value)?;
             }
             FieldId::GlobalBasicAuthRealm => {
                 ensure_basic_auth(&mut self.config.basic_auth).realm = value;
             }
             FieldId::GlobalBasicAuthUsers => {
-                set_basic_auth_users(ensure_basic_auth(&mut self.config.basic_auth), &value);
+                let users = parse_users(&value)?;
+                ensure_basic_auth(&mut self.config.basic_auth).users = users;
             }
             FieldId::LetsEncryptCacheDir => {
                 self.config.letsencrypt.cache_dir = PathBuf::from(value)
@@ -1072,10 +1119,10 @@ impl MenuApp {
                 self.config.letsencrypt.directory_url = none_if_empty(value)
             }
             FieldId::LetsEncryptRenewBeforeDays => {
-                set_parse(value, &mut self.config.letsencrypt.renew_before_days)
+                set_parse(value, &mut self.config.letsencrypt.renew_before_days)?
             }
             FieldId::LetsEncryptCheckIntervalSeconds => {
-                set_parse(value, &mut self.config.letsencrypt.check_interval_seconds)
+                set_parse(value, &mut self.config.letsencrypt.check_interval_seconds)?
             }
             FieldId::HostListenHost(host) => {
                 let host_cfg = ensure_host(&mut self.config, &host);
@@ -1086,16 +1133,16 @@ impl MenuApp {
             FieldId::HostListenPort(host) => {
                 let host_cfg = ensure_host(&mut self.config, &host);
                 let mut listen = host_listen(host_cfg);
-                set_parse(value, &mut listen.port);
+                set_parse(value, &mut listen.port)?;
                 set_host_listen(host_cfg, listen);
             }
             FieldId::HostListenType(host) => {
                 let host_cfg = ensure_host(&mut self.config, &host);
                 let mut listen = host_listen(host_cfg);
-                listen.listener_type = if value.eq_ignore_ascii_case("tcp") {
-                    ListenerType::Tcp
-                } else {
-                    ListenerType::Http
+                listen.listener_type = match value.to_ascii_lowercase().as_str() {
+                    "tcp" => ListenerType::Tcp,
+                    "http" => ListenerType::Http,
+                    _ => return Err("Type must be http or tcp.".to_string()),
                 };
                 set_host_listen(host_cfg, listen);
             }
@@ -1130,8 +1177,10 @@ impl MenuApp {
                 });
             }
             FieldId::HostSslOcspUpdateInterval(host) => {
+                let mut interval = 0;
+                set_parse(value, &mut interval)?;
                 update_ssl(ensure_host(&mut self.config, &host), |ssl| {
-                    set_parse(value.clone(), &mut ssl.ocsp_update_interval)
+                    ssl.ocsp_update_interval = interval
                 });
             }
             FieldId::HostTcpTlsCertificateFile(host) => {
@@ -1144,50 +1193,49 @@ impl MenuApp {
             FieldId::HostTcpTlsHandshakeTimeout(host) => set_parse(
                 value,
                 &mut ensure_tcp_tls(ensure_host(&mut self.config, &host)).handshake_timeout,
-            ),
+            )?,
             FieldId::HostHealthInterval(host) => set_parse(
                 value,
                 &mut ensure_health(ensure_host(&mut self.config, &host)).interval,
-            ),
+            )?,
             FieldId::HostHealthTimeout(host) => set_parse(
                 value,
                 &mut ensure_health(ensure_host(&mut self.config, &host)).timeout,
-            ),
+            )?,
             FieldId::HostHealthUnhealthyThreshold(host) => set_parse(
                 value,
                 &mut ensure_health(ensure_host(&mut self.config, &host)).unhealthy_threshold,
-            ),
+            )?,
             FieldId::HostHealthHealthyThreshold(host) => set_parse(
                 value,
                 &mut ensure_health(ensure_host(&mut self.config, &host)).healthy_threshold,
-            ),
+            )?,
             FieldId::HostHealthConnectTimeout(host) => set_parse(
                 value,
                 &mut ensure_health(ensure_host(&mut self.config, &host)).connect_timeout,
-            ),
+            )?,
             FieldId::HostHealthIoTimeout(host) => set_parse(
                 value,
                 &mut ensure_health(ensure_host(&mut self.config, &host)).io_timeout,
-            ),
+            )?,
             FieldId::HostHealthSigmaThreshold(host) => set_parse(
                 value,
                 &mut ensure_health(ensure_host(&mut self.config, &host)).sigma_threshold,
-            ),
+            )?,
             FieldId::HostBasicAuthEnabled(host) => {
                 set_optional_basic_auth_enabled(
                     &mut ensure_host(&mut self.config, &host).basic_auth,
                     value,
-                );
+                )?;
             }
             FieldId::HostBasicAuthRealm(host) => {
                 ensure_basic_auth(&mut ensure_host(&mut self.config, &host).basic_auth).realm =
                     value;
             }
             FieldId::HostBasicAuthUsers(host) => {
-                set_basic_auth_users(
-                    ensure_basic_auth(&mut ensure_host(&mut self.config, &host).basic_auth),
-                    &value,
-                );
+                let users = parse_users(&value)?;
+                ensure_basic_auth(&mut ensure_host(&mut self.config, &host).basic_auth).users =
+                    users;
             }
             FieldId::PathRedirect(host, path) => {
                 ensure_path(ensure_host(&mut self.config, &host), &path).redirect =
@@ -1214,14 +1262,14 @@ impl MenuApp {
                     if value.trim().is_empty() {
                         None
                     } else {
-                        Some(parse_onoff(&value))
+                        Some(parse_onoff(&value)?)
                     };
             }
             FieldId::PathBasicAuthEnabled(host, path) => {
                 set_optional_basic_auth_enabled(
                     &mut ensure_path(ensure_host(&mut self.config, &host), &path).basic_auth,
                     value,
-                );
+                )?;
             }
             FieldId::PathBasicAuthRealm(host, path) => {
                 ensure_basic_auth(
@@ -1230,12 +1278,11 @@ impl MenuApp {
                 .realm = value;
             }
             FieldId::PathBasicAuthUsers(host, path) => {
-                set_basic_auth_users(
-                    ensure_basic_auth(
-                        &mut ensure_path(ensure_host(&mut self.config, &host), &path).basic_auth,
-                    ),
-                    &value,
-                );
+                let users = parse_users(&value)?;
+                ensure_basic_auth(
+                    &mut ensure_path(ensure_host(&mut self.config, &host), &path).basic_auth,
+                )
+                .users = users;
             }
             FieldId::BackendHost(host, index) => {
                 if let Some(backend) = ensure_host(&mut self.config, &host).backends.get_mut(index)
@@ -1246,19 +1293,20 @@ impl MenuApp {
             FieldId::BackendPort(host, index) => {
                 if let Some(backend) = ensure_host(&mut self.config, &host).backends.get_mut(index)
                 {
-                    set_parse(value, &mut backend.port);
+                    set_parse(value, &mut backend.port)?;
                 }
             }
             FieldId::BackendWeight(host, index) => {
                 if let Some(backend) = ensure_host(&mut self.config, &host).backends.get_mut(index)
                 {
-                    set_parse(value, &mut backend.weight);
+                    set_parse(value, &mut backend.weight)?;
                 }
             }
             field if self.is_bool_field(&field) => self.toggle_field(&field),
             _ => {}
         }
         self.mark_dirty("Value updated.");
+        Ok(())
     }
 
     fn context_from_list_field(&self, field: ListFieldId) -> (Option<String>, Option<String>) {
@@ -1523,6 +1571,22 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
     push_field(
         &mut items,
         1,
+        "max-connections",
+        "Maximum number of simultaneous client connections.",
+        FieldId::GlobalMaxConnections,
+        config,
+    );
+    push_field(
+        &mut items,
+        1,
+        "max-connections-per-ip",
+        "Maximum number of simultaneous HTTP connections per client address. 0 = unlimited.",
+        FieldId::GlobalMaxConnectionsPerIp,
+        config,
+    );
+    push_field(
+        &mut items,
+        1,
         "http2-casper",
         "HTTP/2 CASPER compatibility toggle.",
         FieldId::GlobalHttp2Casper,
@@ -1684,7 +1748,7 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
         &mut items,
         1,
         "basic-auth.users",
-        "Comma-separated user:password pairs.",
+        "Comma-separated user:password pairs. Write \\, for a comma in a password.",
         FieldId::GlobalBasicAuthUsers,
         config,
     );
@@ -1996,7 +2060,7 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
                 &mut items,
                 4,
                 "basic-auth.users",
-                "Comma-separated user:password pairs.",
+                "Comma-separated user:password pairs. Write \\, for a comma in a password.",
                 FieldId::PathBasicAuthUsers(host_name.clone(), path_name.clone()),
                 config,
             );
@@ -2181,7 +2245,7 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
             &mut items,
             2,
             "basic-auth.users",
-            "Comma-separated user:password pairs.",
+            "Comma-separated user:password pairs. Write \\, for a comma in a password.",
             FieldId::HostBasicAuthUsers(host_name.clone()),
             config,
         );
@@ -2222,6 +2286,7 @@ fn push_field(
         scroll: 0,
         mode: Mode::Normal,
         dirty: false,
+        save_invalid: false,
         status: String::new(),
     };
     let value = app.field_value(&field);
@@ -2457,6 +2522,49 @@ fn list_value_mut<'a>(
     }
 }
 
+/// Replace the file in one step, so that a crash cannot leave half of it. It can hold
+/// passwords, so a new file is not readable for everyone; an old one keeps its permissions.
+fn write_config(path: &Path, content: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    // Replace the file a link points to, not the link
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::metadata(&path).ok();
+
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o640);
+
+    let result = (|| {
+        let mut file = options.open(&tmp)?;
+        file.write_all(content)?;
+        if let Some(existing) = &existing {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, fchown};
+                let new = file.metadata()?;
+                if (new.uid(), new.gid()) != (existing.uid(), existing.gid()) {
+                    fchown(&file, Some(existing.uid()), Some(existing.gid()))?;
+                }
+            }
+            file.set_permissions(existing.permissions())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn serialize_config(config: &Config) -> anyhow::Result<String> {
     let yaml = serde_yaml::to_string(config)?;
     Ok(yaml)
@@ -2648,36 +2756,70 @@ fn basic_auth_users(auth: &Option<BasicAuthConfig>) -> String {
         .map(|auth| {
             auth.users
                 .iter()
-                .map(|(user, password)| format!("{user}:{password}"))
+                .map(|(user, password)| escape_user(user, password))
                 .collect::<Vec<_>>()
                 .join(", ")
         })
         .unwrap_or_default()
 }
 
-fn set_optional_basic_auth_enabled(auth: &mut Option<BasicAuthConfig>, value: String) {
+fn set_optional_basic_auth_enabled(
+    auth: &mut Option<BasicAuthConfig>,
+    value: String,
+) -> Result<(), String> {
     if value.trim().is_empty() {
         *auth = None;
     } else {
-        ensure_basic_auth(auth).enabled = parse_onoff(&value);
+        let enabled = parse_onoff(&value)?;
+        ensure_basic_auth(auth).enabled = enabled;
     }
+    Ok(())
 }
 
-fn set_basic_auth_users(auth: &mut BasicAuthConfig, value: &str) {
-    auth.users.clear();
-    for pair in value
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        if let Some((user, password)) = pair.split_once(':') {
-            let user = user.trim();
-            if !user.is_empty() {
-                auth.users
-                    .insert(user.to_string(), password.trim().to_string());
+/// Write "user:password" so that `parse_users` can tell it from the separators around it
+fn escape_user(user: &str, password: &str) -> String {
+    let mut out = String::new();
+    for ch in format!("{user}:{password}").chars() {
+        if matches!(ch, ',' | '\\' | ' ') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Parse comma-separated "user:password" pairs. A backslash makes the next character literal.
+fn parse_users(value: &str) -> Result<IndexMap<String, String>, String> {
+    let mut pairs = vec![String::new()];
+    let mut spaces = String::new(); // Dropped at the end of a pair
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        let pair = pairs.last_mut().expect("never empty");
+        match ch {
+            ',' => {
+                spaces.clear();
+                pairs.push(String::new());
+            }
+            ' ' if pair.is_empty() => {}
+            ' ' => spaces.push(' '),
+            _ => {
+                pair.push_str(&std::mem::take(&mut spaces));
+                pair.push(if ch == '\\' { chars.next().unwrap_or('\\') } else { ch });
             }
         }
     }
+
+    let mut users = IndexMap::new();
+    for pair in pairs.iter().filter(|pair| !pair.is_empty()) {
+        match pair.split_once(':') {
+            Some((user, password)) if !user.is_empty() => {
+                users.insert(user.to_string(), password.to_string());
+            }
+            // Does not repeat the text, which may be part of a password
+            _ => return Err("Each user must be user:password. Write a comma as \\,".to_string()),
+        }
+    }
+    Ok(users)
 }
 
 fn host_summary(host: &HostConfig) -> String {
@@ -2734,10 +2876,11 @@ fn onoff(value: OnOff) -> String {
     if value.is_on() { "ON" } else { "OFF" }.to_string()
 }
 
-fn parse_onoff(value: &str) -> OnOff {
-    match value.to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => OnOff::On,
-        _ => OnOff::Off,
+fn parse_onoff(value: &str) -> Result<OnOff, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(OnOff::On),
+        "off" | "false" | "no" | "0" => Ok(OnOff::Off),
+        _ => Err(format!("Expected ON or OFF, not {value:?}.")),
     }
 }
 
@@ -2778,13 +2921,14 @@ fn comma_list(value: String) -> Option<Vec<String>> {
     }
 }
 
-fn set_parse<T>(value: String, target: &mut T)
+fn set_parse<T>(value: String, target: &mut T) -> Result<(), String>
 where
     T: std::str::FromStr,
 {
-    if let Ok(parsed) = value.parse::<T>() {
-        *target = parsed;
-    }
+    *target = value
+        .parse::<T>()
+        .map_err(|_| format!("Not a valid number: {value:?}."))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2806,14 +2950,15 @@ mod tests {
             scroll: 0,
             mode: Mode::Normal,
             dirty: false,
+            save_invalid: false,
             status: String::new(),
         };
 
-        app.apply_edit(EditTarget::AddHost, "example.com:443".to_string());
+        app.apply_edit(EditTarget::AddHost, "example.com:443".to_string()).unwrap();
         app.apply_edit(
             EditTarget::AddPath("example.com:443".to_string()),
             "/api".to_string(),
-        );
+        ).unwrap();
 
         assert!(app.config.hosts.contains_key("example.com:443"));
         assert!(
@@ -2859,13 +3004,14 @@ mod tests {
             scroll: 0,
             mode: Mode::Normal,
             dirty: false,
+            save_invalid: false,
             status: String::new(),
         };
 
         app.set_field(
             FieldId::GlobalListenRaw,
             "{ host: 127.0.0.1, port: 8080 }".to_string(),
-        );
+        ).unwrap();
 
         let listen = app.config.listen.as_ref().unwrap();
         assert_eq!(listen["host"].as_str(), Some("127.0.0.1"));
@@ -2878,5 +3024,105 @@ mod tests {
         assert_eq!(backend.host, "127.0.0.1");
         assert_eq!(backend.port, 8080);
         assert!(parse_backend("missing-port").is_none());
+    }
+
+    fn app(yaml: &str, path: &Path) -> MenuApp {
+        let config = serde_yaml::from_str(yaml).unwrap();
+        let mut app = MenuApp {
+            config_path: path.to_path_buf(),
+            config,
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            mode: Mode::Normal,
+            dirty: false,
+            save_invalid: false,
+            status: String::new(),
+        };
+        app.rebuild();
+        app
+    }
+
+    const VALID: &str = "hosts:\n  \"a:80\":\n    listen: {port: 80}\n    paths: {\"/\": {status: ON}, \"/b\": {status: ON}}\n  \"b:80\": {}\n";
+
+    #[test]
+    fn passwords_survive_editing() {
+        let mut app = app(VALID, Path::new("x"));
+        let users = [("a", "x,y:z"), ("b", " lead\\ing "), ("c", ""), ("d d", "\\,")];
+        let auth = ensure_basic_auth(&mut app.config.basic_auth);
+        auth.users = users.iter().map(|(u, p)| (u.to_string(), p.to_string())).collect();
+        let before = auth.users.clone();
+        let shown = app.field_value(&FieldId::GlobalBasicAuthUsers);
+        app.apply_edit(EditTarget::Field(FieldId::GlobalBasicAuthUsers), shown).unwrap();
+        assert_eq!(app.config.basic_auth.as_ref().unwrap().users, before);
+
+        assert_eq!(parse_users(" a:1 , b:2 2 ,").unwrap(), IndexMap::from([
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2 2".to_string()),
+        ]));
+        // A mistake must not remove users.
+        app.apply_edit(EditTarget::Field(FieldId::GlobalBasicAuthUsers), "a:x,y".into()).unwrap_err();
+        assert_eq!(app.config.basic_auth.unwrap().users, before);
+    }
+
+    #[test]
+    fn mistakes_change_nothing() {
+        let mut app = app(VALID, Path::new("x"));
+        ensure_basic_auth(&mut app.config.basic_auth);
+        let before = serialize_config(&app.config).unwrap();
+        let (a, b) = ("a:80".to_string(), "b:80".to_string());
+        for (target, value) in [
+            (EditTarget::Field(FieldId::GlobalBasicAuthEnabled), "onn"),
+            (EditTarget::Field(FieldId::GlobalNumThreads), "many"),
+            (EditTarget::Field(FieldId::HostListenPort(a.clone())), "99999"),
+            (EditTarget::Field(FieldId::HostListenType(a.clone())), "udp"),
+            (EditTarget::RenameHost(a.clone()), b.as_str()),
+            (EditTarget::RenamePath(a.clone(), "/b".into()), "/"),
+            (EditTarget::AddBackend(a), "nohost"),
+        ] {
+            app.apply_edit(target.clone(), value.into()).expect_err(&format!("{target:?}"));
+        }
+        assert_eq!(serialize_config(&app.config).unwrap(), before);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn saving_checks_and_never_loses_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/pyx.yaml");
+        let mut menu = app(VALID, &path);
+        menu.save();
+        assert!(menu.status.starts_with("Saved"), "{}", menu.status);
+        Config::load(&path).unwrap().resolve().unwrap();
+
+        let saved = std::fs::read(&path).unwrap();
+        menu.apply_edit(EditTarget::RenamePath("a:80".into(), "/b".into()), "b".into()).unwrap();
+        menu.save();
+        assert!(menu.status.contains("NOT saved") && menu.dirty, "{}", menu.status);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        menu.save();
+        assert!(menu.status.contains("invalid") && !menu.dirty, "{}", menu.status);
+
+        // A file where a directory is needed
+        let mut menu = app(VALID, &path.join("below/pyx.yaml"));
+        menu.save();
+        assert!(menu.status.contains("NOT saved"), "{}", menu.status);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_permissions_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("real"), dir.path().join("link"));
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        write_config(&file, b"1").unwrap();
+        assert_eq!(mode(&file) & 0o007, 0, "readable for everyone");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o604)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        write_config(&link, b"2").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!((std::fs::read(&file).unwrap(), mode(&file)), (b"2".to_vec(), 0o604));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "temporary file left");
     }
 }

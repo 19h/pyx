@@ -217,6 +217,14 @@ pub struct Config {
     #[serde(default = "default_limit_request_body")]
     pub limit_request_body: u64,
 
+    /// Maximum number of simultaneous client connections
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+
+    /// Maximum number of simultaneous HTTP connections per client address (0 = unlimited)
+    #[serde(default = "default_max_connections_per_ip")]
+    pub max_connections_per_ip: u32,
+
     /// HTTP/2 CASPER (cache-aware server push)
     #[serde(default)]
     pub http2_casper: OnOff,
@@ -337,6 +345,14 @@ fn default_limit_request_body() -> u64 {
     10 * 1024 * 1024 // Reduced from 20GB to 10MB for security
 }
 
+fn default_max_connections() -> u32 {
+    crate::limits::DEFAULT_MAX_CONNECTIONS
+}
+
+fn default_max_connections_per_ip() -> u32 {
+    crate::limits::DEFAULT_MAX_CONNECTIONS_PER_IP
+}
+
 fn default_http2_idle_timeout() -> u64 {
     180
 }
@@ -438,7 +454,12 @@ impl Default for LetsEncryptConfig {
 }
 
 fn default_letsencrypt_cache_dir() -> PathBuf {
-    PathBuf::from("/var/lib/styx/letsencrypt")
+    // Default of older versions
+    let old = PathBuf::from("/var/lib/styx/letsencrypt");
+    if old.is_dir() {
+        return old;
+    }
+    PathBuf::from("/var/lib/pyx/letsencrypt")
 }
 
 fn default_letsencrypt_renew_before_days() -> u64 {
@@ -801,12 +822,23 @@ pub struct PathConfig {
     pub proxy_header_set: HeaderValue,
 }
 
+impl PathConfig {
+    fn has_action(&self) -> bool {
+        self.redirect.is_some()
+            || self.status.is_on()
+            || self.file_dir.is_some()
+            || self.proxy_reverse_url.is_some()
+    }
+}
+
 /// Parsed and resolved configuration ready for use
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub num_threads: usize,
     pub pid_file: Option<PathBuf>,
     pub limit_request_body: u64,
+    pub max_connections: u32,
+    pub max_connections_per_ip: u32,
     pub proxy_timeout_io: Duration,
     pub global_headers: HeaderRules,
     pub listeners: Vec<ResolvedListener>,
@@ -817,8 +849,6 @@ pub struct ResolvedConfig {
     pub http2: Http2Config,
     /// HTTP/3 settings
     pub http3: Http3Config,
-    /// SNI fallback setting (global across all listeners)
-    pub sni_fallback: bool,
 }
 
 /// HTTP/2 configuration settings
@@ -947,11 +977,15 @@ pub struct ResolvedListener {
 }
 
 /// TLS configuration for a listener
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TlsListenerConfig {
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
     pub letsencrypt: bool,
+    /// Refuse TLS 1.2
+    pub tls13_only: bool,
+    /// Host whose certificate is sent to clients that name no known host
+    pub fallback_host: Option<String>,
 }
 
 /// Resolved host configuration
@@ -1016,12 +1050,18 @@ impl HeaderRules {
             set: parse_headers(&set.0),
             set_if_empty: parse_headers(&set_if_empty.0),
             merge: parse_headers(&merge.0),
-            unset: unset.0.clone(),
+            unset: unset.0.iter().map(|name| name.trim().to_string()).collect(),
         }
     }
 
     pub fn merge_with(&self, other: &HeaderRules) -> HeaderRules {
         let mut result = self.clone();
+
+        // A narrower scope can remove what a wider one adds
+        let removed = |name: &str| other.unset.iter().any(|u| u.trim().eq_ignore_ascii_case(name));
+        result.set.retain(|(name, _)| !removed(name));
+        result.set_if_empty.retain(|(name, _)| !removed(name));
+        result.merge.retain(|(name, _)| !removed(name));
 
         // For set, set_if_empty, and unset: simple extend is fine since they override/remove
         result.set.extend(other.set.iter().cloned());
@@ -1063,6 +1103,25 @@ impl HeaderRules {
 
         result
     }
+}
+
+/// Reject header rules that could never be applied. `lines` hold "Name: value", `names` only names.
+fn check_headers(context: &str, lines: &[&HeaderValue], names: &HeaderValue) -> anyhow::Result<()> {
+    for line in lines.iter().flat_map(|l| &l.0) {
+        let valid = line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().parse::<http::HeaderName>().is_ok()
+                && http::HeaderValue::from_str(value.trim()).is_ok()
+        });
+        if !valid {
+            anyhow::bail!("{context}: invalid header {line:?}, expected \"Name: value\"");
+        }
+    }
+    for name in &names.0 {
+        if name.trim().parse::<http::HeaderName>().is_err() {
+            anyhow::bail!("{context}: invalid header name {name:?}");
+        }
+    }
+    Ok(())
 }
 
 fn parse_headers(headers: &[String]) -> Vec<(String, String)> {
@@ -1125,9 +1184,80 @@ impl Config {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {}", path.display(), e))?;
-        let config: Config = serde_yaml::from_str(&content)
+        let (config, warnings) = Self::parse(&content)
             .map_err(|e| anyhow::anyhow!("invalid configuration in {}: {}", path.display(), e))?;
+        for warning in warnings {
+            warn!("{}: {}", path.display(), warning);
+        }
         Ok(config)
+    }
+
+    /// Parse a configuration and list the settings in it that have no effect
+    pub fn parse(content: &str) -> anyhow::Result<(Self, Vec<String>)> {
+        let mut unknown = Vec::new();
+        let mut on_unknown = |path: serde_ignored::Path| {
+            let path = path.to_string().replace(".?", "");
+            // Conventional place for YAML anchors
+            if !path.starts_with("x-") {
+                unknown.push(format!("unknown setting {path} is ignored"));
+            }
+        };
+        let config: Config = if content.contains("<<") {
+            // Merge keys need a separate step, which loses line numbers in errors
+            let mut value: serde_yaml::Value = serde_yaml::from_str(content)?;
+            value.apply_merge()?;
+            serde_ignored::deserialize(value, &mut on_unknown)?
+        } else {
+            serde_ignored::deserialize(serde_yaml::Deserializer::from_str(content), &mut on_unknown)?
+        };
+        unknown.extend(config.inactive_settings());
+        Ok((config, unknown))
+    }
+
+    /// Settings accepted for h2o compatibility that pyx does not implement. Default values
+    /// are not reported, because the menu writes them all.
+    fn inactive_settings(&self) -> Vec<String> {
+        let mut found: Vec<String> = [
+            ("user", self.user.is_some()),
+            ("access-log", self.access_log != default_access_log()),
+            ("error-log", self.error_log != default_error_log()),
+            ("compress", self.compress.is_on()),
+            ("http2-casper", self.http2_casper.is_on()),
+            ("duration-stats", self.duration_stats.is_on()),
+            (
+                "proxy.timeout.keepalive",
+                self.proxy_timeout_keepalive != default_proxy_timeout_keepalive(),
+            ),
+            ("ssl-session-resumption", self.ssl_session_resumption.is_some()),
+            ("listen (outside of hosts)", self.listen.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, used)| *used)
+        .map(|(name, _)| format!("setting {name} is not supported and has no effect"))
+        .collect();
+
+        for (host_name, host) in &self.hosts {
+            if let Some(ssl) = host.listen.as_ref().and_then(|l| l.ssl.as_ref()) {
+                for (name, used) in [
+                    ("cipher-suite", ssl.cipher_suite.is_some()),
+                    ("cipher-preference", ssl.cipher_preference != default_cipher_preference()),
+                    ("dh-file", ssl.dh_file.is_some()),
+                    ("ocsp-update-interval", ssl.ocsp_update_interval != 0),
+                ] {
+                    if used {
+                        found.push(format!(
+                            "{host_name}: setting ssl.{name} is not supported and has no effect"
+                        ));
+                    }
+                }
+            }
+            for (path, config) in &host.paths {
+                if !config.has_action() {
+                    found.push(format!("{host_name}{path}: path does nothing and is ignored"));
+                }
+            }
+        }
+        found
     }
 
     /// Reject values that the protocol libraries would panic on
@@ -1141,6 +1271,9 @@ impl Config {
         {
             anyhow::bail!("http2 initial windows must not exceed {}", MAX_WINDOW);
         }
+        if self.max_connections == 0 {
+            anyhow::bail!("max-connections must be at least 1");
+        }
         if self.http2_idle_timeout == 0 {
             anyhow::bail!("http2-idle-timeout must be at least 1");
         }
@@ -1150,6 +1283,11 @@ impl Config {
     /// Resolve configuration into runtime format
     pub fn resolve(&self) -> anyhow::Result<ResolvedConfig> {
         self.check_limits()?;
+        check_headers(
+            "global",
+            &[&self.header_set, &self.header_setifempty, &self.header_merge],
+            &self.header_unset,
+        )?;
 
         let global_headers = HeaderRules::from_config(
             &self.header_set,
@@ -1168,7 +1306,6 @@ impl Config {
         let mut listeners = Vec::new();
         let mut tcp_listeners = Vec::new();
         let mut seen_tcp_addrs = std::collections::HashSet::new();
-        let mut sni_fallback = false; // Default to secure mode
 
         for (host_name, host_config) in &self.hosts {
             // Parse host:port from name
@@ -1200,15 +1337,12 @@ impl Config {
                 // Handle HTTP listeners. Hosts can share an address, so each one is checked.
                 listen = Some(addr);
                 let tls_config = match &listen_config.ssl {
-                    Some(ssl) => {
-                        sni_fallback |= ssl.sni_fallback.is_on();
-                        Some(Arc::new(self.resolve_tls(host_name, ssl)?))
-                    }
+                    Some(ssl) => Some(Arc::new(self.resolve_tls(host_name, ssl)?)),
                     None => None,
                 };
                 match listeners
-                    .iter()
-                    .find(|l: &&ResolvedListener| l.addr == addr)
+                    .iter_mut()
+                    .find(|l: &&mut ResolvedListener| l.addr == addr)
                 {
                     Some(existing) if existing.tls_config.is_some() != tls_config.is_some() => {
                         anyhow::bail!(
@@ -1216,7 +1350,19 @@ impl Config {
                              every host on an address must agree"
                         );
                     }
-                    Some(_) => {}
+                    Some(existing) => {
+                        if let (Some(shared), Some(tls)) = (&mut existing.tls_config, tls_config) {
+                            let shared = Arc::make_mut(shared);
+                            if shared.tls13_only != tls.tls13_only {
+                                // The version is agreed on before the host is known
+                                warn!("{addr}: hosts differ in minimum-version, using TLSv1.3");
+                                shared.tls13_only = true;
+                            }
+                            if shared.fallback_host.is_none() {
+                                shared.fallback_host = tls.fallback_host.clone();
+                            }
+                        }
+                    }
                     None => listeners.push(ResolvedListener { addr, tls_config }),
                 }
             }
@@ -1225,6 +1371,12 @@ impl Config {
             if !host_config.backends.is_empty() && host_config.paths.is_empty() {
                 continue;
             }
+
+            check_headers(
+                host_name,
+                &[&host_config.header_set, &host_config.header_setifempty, &host_config.header_merge],
+                &host_config.header_unset,
+            )?;
 
             // Resolve routes
             let mut routes = Vec::new();
@@ -1249,6 +1401,17 @@ impl Config {
                 if has_dots || crate::request_path::normalize(path).is_err() {
                     anyhow::bail!("{context}: path must start with / and have no . or .. segments");
                 }
+                check_headers(
+                    &context,
+                    &[
+                        &path_config.header_set,
+                        &path_config.header_setifempty,
+                        &path_config.header_merge,
+                        &path_config.proxy_header_set,
+                        &path_config.proxy_header_add,
+                    ],
+                    &path_config.header_unset,
+                )?;
                 let expires = parse_expires(&path_config.expires);
                 if path_config.expires.is_some() && expires.is_none() {
                     anyhow::bail!("{context}: invalid expires {:?}", path_config.expires);
@@ -1280,6 +1443,9 @@ impl Config {
                         upstream: upstream.clone(),
                         preserve_host,
                     }
+                } else if path_config.basic_auth.as_ref().is_some_and(|a| a.enabled.is_on()) {
+                    // Requests would fall through to a shorter path without this password
+                    anyhow::bail!("{context}: basic-auth has no effect on a path that does nothing");
                 } else {
                     continue;
                 };
@@ -1291,26 +1457,17 @@ impl Config {
                     &path_config.header_unset,
                 );
 
+                // "set" replaces what the client sent, "add" appends to it
                 let proxy_headers = HeaderRules::from_config(
                     &path_config.proxy_header_set,
                     &Default::default(),
-                    &Default::default(),
+                    &path_config.proxy_header_add,
                     &Default::default(),
                 );
                 let route_basic_auth = match &path_config.basic_auth {
                     Some(auth) => auth.resolve(&format!("path {host_name}{path}"))?,
                     None => host_basic_auth.clone(),
                 };
-                // Add proxy.header.add as well
-                let mut proxy_headers = proxy_headers;
-                for h in &path_config.proxy_header_add.0 {
-                    if let Some((k, v)) = h.split_once(':') {
-                        proxy_headers
-                            .set
-                            .push((k.trim().to_string(), v.trim().to_string()));
-                    }
-                }
-
                 routes.push(ResolvedRoute {
                     path: path.clone(),
                     action,
@@ -1351,6 +1508,8 @@ impl Config {
             },
             pid_file: self.pid_file.clone(),
             limit_request_body: self.limit_request_body,
+            max_connections: self.max_connections,
+            max_connections_per_ip: self.max_connections_per_ip,
             proxy_timeout_io: Duration::from_millis(self.proxy_timeout_io),
             global_headers,
             listeners,
@@ -1371,7 +1530,6 @@ impl Config {
                 stream_receive_window: self.http3_stream_receive_window,
                 connection_receive_window: self.http3_connection_receive_window,
             },
-            sni_fallback,
         })
     }
 
@@ -1390,14 +1548,19 @@ impl Config {
             );
         }
 
-        // Note: We currently ignore minimum_version as TlsManager uses a shared resolver
-        // Implementing per-listener TLS versions would require significant architectural changes
-        let _ = parse_tls_version(&ssl.minimum_version);
+        let (host, _) = crate::routing::split_host(host_name);
+        if letsencrypt && host.contains('*') {
+            anyhow::bail!("{host_name}: Let's Encrypt cannot issue wildcard certificates this way");
+        }
+        let minimum = parse_tls_version(&ssl.minimum_version)
+            .map_err(|e| anyhow::anyhow!("{host_name}: {e}"))?;
 
         Ok(TlsListenerConfig {
             cert_path: ssl.certificate_file.clone(),
             key_path: ssl.key_file.clone(),
             letsencrypt,
+            tls13_only: minimum == rustls::ProtocolVersion::TLSv1_3,
+            fallback_host: ssl.sni_fallback.is_on().then_some(host),
         })
     }
 }
@@ -1470,24 +1633,15 @@ fn parse_host_port(s: &str) -> anyhow::Result<(String, u16)> {
     }
 }
 
-fn parse_tls_version(s: &str) -> rustls::ProtocolVersion {
+fn parse_tls_version(s: &str) -> anyhow::Result<rustls::ProtocolVersion> {
     match s.to_uppercase().as_str() {
-        "TLSV1" | "TLSV1.0" => {
-            // TLS 1.0 is deprecated and insecure, force upgrade to 1.2
-            warn!("TLS 1.0 is deprecated and insecure - forcing upgrade to TLS 1.2 minimum");
-            rustls::ProtocolVersion::TLSv1_2
+        "SSLV2" | "SSLV3" | "TLSV1" | "TLSV1.0" | "TLSV1.1" => {
+            warn!("{} is insecure and not supported, using TLS 1.2 as the minimum", s);
+            Ok(rustls::ProtocolVersion::TLSv1_2)
         }
-        "TLSV1.1" => {
-            // TLS 1.1 is deprecated and insecure, force upgrade to 1.2
-            warn!("TLS 1.1 is deprecated and insecure - forcing upgrade to TLS 1.2 minimum");
-            rustls::ProtocolVersion::TLSv1_2
-        }
-        "TLSV1.2" => rustls::ProtocolVersion::TLSv1_2,
-        "TLSV1.3" => rustls::ProtocolVersion::TLSv1_3,
-        _ => {
-            warn!("Unknown TLS version '{}' - defaulting to TLS 1.2", s);
-            rustls::ProtocolVersion::TLSv1_2
-        }
+        "TLSV1.2" => Ok(rustls::ProtocolVersion::TLSv1_2),
+        "TLSV1.3" => Ok(rustls::ProtocolVersion::TLSv1_3),
+        _ => anyhow::bail!("unknown minimum-version {:?}", s),
     }
 }
 
@@ -1686,49 +1840,48 @@ mod tests {
     #[test]
     fn test_parse_tls_version_v1() {
         // TLS 1.0 is deprecated, forced upgrade to 1.2
-        let version = parse_tls_version("TLSv1");
+        let version = parse_tls_version("TLSv1").unwrap();
         assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
     }
 
     #[test]
     fn test_parse_tls_version_v10() {
         // TLS 1.0 is deprecated, forced upgrade to 1.2
-        let version = parse_tls_version("TLSv1.0");
+        let version = parse_tls_version("TLSv1.0").unwrap();
         assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
     }
 
     #[test]
     fn test_parse_tls_version_v11() {
         // TLS 1.1 is deprecated, forced upgrade to 1.2
-        let version = parse_tls_version("TLSv1.1");
+        let version = parse_tls_version("TLSv1.1").unwrap();
         assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
     }
 
     #[test]
     fn test_parse_tls_version_v12() {
-        let version = parse_tls_version("TLSv1.2");
+        let version = parse_tls_version("TLSv1.2").unwrap();
         assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
     }
 
     #[test]
     fn test_parse_tls_version_v13() {
-        let version = parse_tls_version("TLSv1.3");
+        let version = parse_tls_version("TLSv1.3").unwrap();
         assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
     }
 
     #[test]
     fn test_parse_tls_version_lowercase() {
-        let version = parse_tls_version("tlsv1.2");
+        let version = parse_tls_version("tlsv1.2").unwrap();
         assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
     }
 
     #[test]
-    fn test_parse_tls_version_unknown_defaults_to_12() {
-        let version = parse_tls_version("SSLv3");
+    fn test_parse_tls_version_old_and_unknown() {
+        let version = parse_tls_version("SSLv3").unwrap();
         assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
 
-        let version = parse_tls_version("invalid");
-        assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
+        assert!(parse_tls_version("invalid").is_err());
     }
 
     // =====================================================================
@@ -2288,8 +2441,9 @@ hosts:
         let host = resolved.hosts.get("example.com:80").unwrap();
         let proxy_headers = &host.routes[0].proxy_headers;
 
-        // Both proxy.header.set and proxy.header.add should be in set
-        assert_eq!(proxy_headers.set.len(), 2);
+        assert_eq!(proxy_headers.set.len(), 1);
+        // Appended to what the client sent
+        assert_eq!(proxy_headers.merge, [("X-Added".to_string(), "value".to_string())]);
     }
 
     #[test]
@@ -2494,7 +2648,7 @@ hosts: {}
         assert!(!config.letsencrypt.enabled.is_on());
         assert_eq!(
             config.letsencrypt.cache_dir,
-            PathBuf::from("/var/lib/styx/letsencrypt")
+            default_letsencrypt_cache_dir()
         );
         assert_eq!(config.letsencrypt.renew_before_days, 30);
         assert_eq!(config.letsencrypt.check_interval_seconds, 43200);
@@ -2507,7 +2661,7 @@ letsencrypt:
   enabled: ON
   contact:
     - mailto:admin@example.com
-  cache-dir: /tmp/styx-acme
+  cache-dir: /tmp/pyx-acme
   staging: ON
   terms-of-service-agreed: ON
   renew-before-days: 14
@@ -2520,7 +2674,7 @@ hosts: {}
         assert_eq!(config.letsencrypt.contact, vec!["mailto:admin@example.com"]);
         assert_eq!(
             config.letsencrypt.cache_dir,
-            PathBuf::from("/tmp/styx-acme")
+            PathBuf::from("/tmp/pyx-acme")
         );
         assert!(config.letsencrypt.staging.is_on());
         assert!(config.letsencrypt.terms_of_service_agreed.is_on());

@@ -7,7 +7,7 @@ pub mod static_files;
 
 use crate::acme::AcmeManager;
 use crate::config::{HeaderRules, ResolvedConfig, RouteAction};
-use crate::limits::{ConnectionGuard, ConnectionLimits};
+use crate::limits::{ConnectionGuard, ConnectionLimits, accept};
 use crate::minify::minify_html_response;
 use crate::middleware::{
     apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
@@ -18,7 +18,7 @@ use crate::proxy::{
     is_websocket_upgrade,
 };
 use crate::routing::{MatchResult, Router, split_host};
-use crate::tls::{NegotiatedProtocol, TlsManager};
+use crate::tls::{ALPN_H2, ALPN_HTTP11, NegotiatedProtocol, TlsManager};
 use crate::{Body, BoxError, full_body};
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -27,11 +27,14 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use static_files::{StaticFileConfig, serve_static};
+use parking_lot::Mutex;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, trace, warn};
@@ -55,6 +58,36 @@ struct ClientConnection {
     peer: SocketAddr,
     /// Keeps the connection counted, also after it turns into a WebSocket tunnel
     guard: Arc<ConnectionGuard>,
+    /// When the connection was opened or last used for a new request
+    last_request: Arc<Mutex<Instant>>,
+}
+
+impl ClientConnection {
+    /// Completes when no new request has come for `limit`
+    async fn idle(&self, limit: Duration) {
+        loop {
+            let deadline = *self.last_request.lock() + limit;
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline.into()).await;
+        }
+    }
+}
+
+/// Run a connection to its end. When `stop` completes, finish the requests in progress only.
+async fn drive<C: Future>(
+    connection: C,
+    stop: impl Future<Output = ()>,
+    graceful_shutdown: impl FnOnce(Pin<&mut C>),
+) -> C::Output {
+    tokio::pin!(connection);
+    tokio::select! {
+        result = &mut connection => return result,
+        _ = stop => {}
+    }
+    graceful_shutdown(connection.as_mut());
+    connection.await
 }
 
 /// Main HTTP server
@@ -73,7 +106,11 @@ pub struct Server {
 
 impl Server {
     /// Create a new server from configuration
-    pub fn new(config: ResolvedConfig, raw_config: crate::config::Config) -> Arc<Self> {
+    pub fn new(
+        config: ResolvedConfig,
+        raw_config: crate::config::Config,
+        limits: Arc<ConnectionLimits>,
+    ) -> Arc<Self> {
         let router = Arc::new(Router::new(&config.hosts));
 
         let proxy_config = ProxyConfig {
@@ -82,7 +119,7 @@ impl Server {
         };
         let proxy = ReverseProxy::new(proxy_config);
 
-        let tls_manager = Arc::new(TlsManager::with_default_fallback(config.sni_fallback));
+        let tls_manager = Arc::new(TlsManager::new());
         let acme_manager = AcmeManager::from_config(&raw_config, Arc::clone(&tls_manager));
 
         // Merge global headers with security defaults
@@ -97,7 +134,7 @@ impl Server {
             acme_manager,
             stats: Arc::new(ServerStats::default()),
             global_headers,
-            limits: Arc::new(ConnectionLimits::default()),
+            limits,
         })
     }
 
@@ -114,11 +151,6 @@ impl Server {
     /// Get the certificates (for HTTP/3 server)
     pub fn tls_manager(&self) -> Arc<TlsManager> {
         Arc::clone(&self.tls_manager)
-    }
-
-    /// Get the connection limits (for HTTP/3 server)
-    pub fn limits(&self) -> Arc<ConnectionLimits> {
-        Arc::clone(&self.limits)
     }
 
     /// Load the certificates of every host with ssl settings
@@ -138,7 +170,8 @@ impl Server {
         }
     }
 
-    /// Run the server. Fails if any listener cannot be opened; returns at once if there are none.
+    /// Run the server until shutdown. Fails if any listener cannot be opened; returns at once
+    /// if there are none.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         info!("Starting pyx reverse proxy");
 
@@ -151,7 +184,7 @@ impl Server {
         }
 
         self.load_certificates();
-        let mut handles = Vec::new();
+        let mut running = tokio::task::JoinSet::new();
 
         if let Some(acme_manager) = &self.acme_manager {
             acme_manager.load_cached_certificates();
@@ -165,13 +198,12 @@ impl Server {
             let addr = listener_config.addr;
             let tls_config = listener_config.tls_config.clone();
 
-            let handle = tokio::spawn(async move {
-                if let Err(e) = server.run_listener(listener, addr, tls_config).await {
-                    error!("Listener {} failed: {}", addr, e);
-                }
+            running.spawn(async move {
+                server
+                    .run_listener(listener, addr, tls_config)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("listener {}: {}", addr, e))
             });
-
-            handles.push(handle);
         }
 
         if let Some(acme_manager) = &self.acme_manager {
@@ -179,8 +211,8 @@ impl Server {
         }
 
         // Wait for all listeners
-        for handle in handles {
-            handle.await?;
+        while let Some(result) = running.join_next().await {
+            result??;
         }
 
         Ok(())
@@ -201,25 +233,25 @@ impl Server {
         info!("Listening on {}{}", addr, tls_label);
 
         // Build TLS acceptor if needed
-        let tls_acceptor = if tls_config.is_some() {
-            // Use HTTP/1-only config if HTTP/2 is disabled
-            let server_config = if self.config.http2.enabled {
-                self.tls_manager.build_server_config()?
-            } else {
-                self.tls_manager.build_server_config_http1_only()?
-            };
-            Some(TlsAcceptor::from(server_config))
-        } else {
-            None
+        let tls_acceptor = match &tls_config {
+            Some(tls_config) => {
+                let alpn: &[&[u8]] = if self.config.http2.enabled {
+                    &[ALPN_H2, ALPN_HTTP11]
+                } else {
+                    &[ALPN_HTTP11]
+                };
+                let config = self.tls_manager.build_server_config(tls_config, alpn)?;
+                Some(TlsAcceptor::from(Arc::new(config)))
+            }
+            None => None,
         };
 
+        let shutdown = self.limits.shutdown();
+        tokio::pin!(shutdown);
         loop {
-            let (stream, peer_addr) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    warn!("Accept error: {}", e);
-                    continue;
-                }
+            let (stream, peer_addr) = tokio::select! {
+                connection = accept(&listener) => connection,
+                _ = &mut shutdown => return Ok(()),
             };
 
             let guard = match self.limits.acquire(peer_addr.ip()) {
@@ -240,6 +272,7 @@ impl Server {
                 listener: addr,
                 peer: peer_addr,
                 guard,
+                last_request: Arc::new(Mutex::new(Instant::now())),
             };
 
             tokio::spawn(async move {
@@ -285,15 +318,15 @@ impl Server {
 
         // Serve connection
         // Use with_upgrades() to support WebSocket upgrades
-        builder
+        let connection = builder
             .serve_connection(
                 io,
                 service_fn(move |req| {
                     Arc::clone(&server).handle_request(req, client.clone(), false)
                 }),
             )
-            .with_upgrades()
-            .await?;
+            .with_upgrades();
+        drive(connection, self.limits.shutdown(), |c| c.graceful_shutdown()).await?;
 
         Ok(())
     }
@@ -369,15 +402,15 @@ impl Server {
 
         // Serve connection
         // Use with_upgrades() to support WebSocket upgrades (wss://)
-        builder
+        let connection = builder
             .serve_connection(
                 io,
                 service_fn(move |req| {
                     Arc::clone(&server).handle_request(req, client.clone(), true)
                 }),
             )
-            .with_upgrades()
-            .await?;
+            .with_upgrades();
+        drive(connection, self.limits.shutdown(), |c| c.graceful_shutdown()).await?;
 
         Ok(())
     }
@@ -400,7 +433,8 @@ impl Server {
         let h2_config = &self.config.http2;
         builder
             .timer(hyper_util::rt::TokioTimer::new())
-            .keep_alive_interval(Duration::from_secs(h2_config.idle_timeout))
+            // Finds dead connections; idle ones are closed below
+            .keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(20))
             .max_concurrent_streams(h2_config.max_concurrent_streams)
             .initial_stream_window_size(h2_config.initial_stream_window)
@@ -408,14 +442,21 @@ impl Server {
             .max_frame_size(h2_config.max_frame_size);
 
         // Serve connection
-        builder
-            .serve_connection(
-                io,
-                service_fn(move |req| {
-                    Arc::clone(&server).handle_request(req, client.clone(), true)
-                }),
-            )
-            .await?;
+        let idle_timeout = Duration::from_secs(h2_config.idle_timeout);
+        let stop = {
+            let (client, shutdown) = (client.clone(), self.limits.shutdown());
+            async move {
+                tokio::select! {
+                    _ = shutdown => {}
+                    _ = client.idle(idle_timeout) => {}
+                }
+            }
+        };
+        let connection = builder.serve_connection(
+            io,
+            service_fn(move |req| Arc::clone(&server).handle_request(req, client.clone(), true)),
+        );
+        drive(connection, stop, |c| c.graceful_shutdown()).await?;
 
         Ok(())
     }
@@ -428,6 +469,7 @@ impl Server {
         is_tls: bool,
     ) -> Result<Response<Body>, Infallible> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
+        *client.last_request.lock() = Instant::now();
 
         // SECURITY: everything below must see the same path that is authorised.
         match crate::request_path::normalize_uri(request.uri()) {
