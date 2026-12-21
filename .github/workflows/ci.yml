@@ -1,0 +1,56 @@
+name: CI
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 2 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # Cargo.toml promises this version
+  minimum-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.88 --profile minimal && rustup default 1.88
+      - run: cargo check --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
+  nightly-suite:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      PROPTEST_CASES: 50000
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      # Some bugs only show in release builds
+      - run: PYX_BIN="$PWD/target/release/pyx" cargo test --locked
+
+  fuzz:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [request_path, range_header, upstream_url, client_hello, config, host_header, header_rules, minify_html]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600

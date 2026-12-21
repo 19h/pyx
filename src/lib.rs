@@ -17,6 +17,14 @@ pub mod systemd;
 pub mod tcp_proxy;
 pub mod tls;
 
+/// Access to private parsers for the targets in `fuzz/`. Each function checks its result.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    pub use crate::proxy::fuzz_upstream;
+    pub use crate::server::static_files::fuzz_range;
+    pub use crate::tcp_proxy::fuzz_client_hello;
+}
+
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Body of every request sent upstream and every response sent to a client
 pub type Body = http_body_util::combinators::BoxBody<bytes::Bytes, BoxError>;
@@ -450,11 +458,10 @@ fn run_quick_static_server(
                 });
 
                 let io = TokioIo::new(stream);
-                if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
-                    if !e.to_string().contains("connection closed") {
+                if let Err(e) = http1::Builder::new().serve_connection(io, service).await
+                    && !e.to_string().contains("connection closed") {
                         error!("Connection error from {}: {}", remote_addr, e);
                     }
-                }
             });
         }
 

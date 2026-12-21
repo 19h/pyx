@@ -540,12 +540,11 @@ impl MenuApp {
                 }
             }
             ItemKind::Backend { host, index } => {
-                if let Some(host_cfg) = self.config.hosts.get_mut(&host) {
-                    if index < host_cfg.backends.len() {
+                if let Some(host_cfg) = self.config.hosts.get_mut(&host)
+                    && index < host_cfg.backends.len() {
                         host_cfg.backends.remove(index);
                         self.mark_dirty("Backend removed.");
                     }
-                }
             }
             ItemKind::Contact(index) => {
                 if index < self.config.letsencrypt.contact.len() {

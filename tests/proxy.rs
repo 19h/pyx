@@ -269,3 +269,23 @@ fn header_rules_follow_scope_and_add_appends() {
     assert!(sent.contains("x-set: pyx") && !sent.contains("x-set: client"), "{sent}");
     assert!(sent.contains("x-add: client") && sent.contains("x-add: pyx"), "{sent}");
 }
+
+#[test]
+fn asterisk_target_cannot_change_the_upstream_host() {
+    let b = Backend::ok("x");
+    let (_p, port) = start(&url(&b), "", "");
+    let reply = request(port, "OPTIONS", "*", &format!("localhost:{port}"), "", b"");
+    assert_eq!(reply.status, 400);
+    assert!(b.requests().is_empty());
+}
+
+#[test]
+fn html_the_minifier_cannot_handle_is_passed_through() {
+    let page = b"<html><style>a{b:\"\xff\"}</style>  <p>x</p></html>";
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", page.len()).into_bytes();
+    response.extend_from_slice(page);
+    let b = Backend::new(Script::Respond(response));
+    // The harness also fails if pyx panics.
+    let (_p, port) = start(&url(&b), ", minify: {html: true}", "");
+    assert_eq!(get(port, "/").body, page);
+}

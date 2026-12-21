@@ -93,11 +93,9 @@ pub fn apply_response_headers<B>(response: &mut Response<B>, rules: &HeaderRules
     for (name, value) in rules.set_if_empty.iter().rev() {
         if let (Ok(header_name), Ok(header_value)) =
             (HeaderName::from_str(name), HeaderValue::from_str(value))
-        {
-            if !headers.contains_key(&header_name) {
+            && !headers.contains_key(&header_name) {
                 headers.insert(header_name, header_value);
             }
-        }
     }
 
     // Apply merges (append to existing)
@@ -178,11 +176,9 @@ pub fn apply_request_headers(headers: &mut HeaderMap, rules: &HeaderRules) {
     for (name, value) in rules.set_if_empty.iter().rev() {
         if let (Ok(header_name), Ok(header_value)) =
             (HeaderName::from_str(name), HeaderValue::from_str(value))
-        {
-            if !headers.contains_key(&header_name) {
+            && !headers.contains_key(&header_name) {
                 headers.insert(header_name, header_value);
             }
-        }
     }
 
     // Apply sets
@@ -255,7 +251,7 @@ pub fn redirect_response(status: u16, location: &str) -> Response<Full<Bytes>> {
     }
 
     // Sanitize location header value to prevent response splitting
-    let sanitized_location = location.replace('\r', "").replace('\n', "");
+    let sanitized_location = location.replace(['\r', '\n'], "");
 
     let body = format!(
         "<!DOCTYPE html>\n<html><head><title>Redirect</title></head>\n\
@@ -305,15 +301,14 @@ fn is_safe_redirect_url(url: &str) -> bool {
     }
 
     // For absolute URLs, validate scheme
-    if let Ok(parsed) = url.parse::<http::Uri>() {
-        if let Some(scheme) = parsed.scheme_str() {
+    if let Ok(parsed) = url.parse::<http::Uri>()
+        && let Some(scheme) = parsed.scheme_str() {
             // Only allow http/https schemes
             if scheme == "http" || scheme == "https" {
                 // Could add additional host validation here if needed
                 return true;
             }
         }
-    }
 
     // Reject javascript:, data:, file:, etc.
     false
@@ -982,9 +977,9 @@ mod tests {
         assert!(!rules.set_if_empty.iter().any(|(n, _)| n == "Cache-Control"));
 
         // Check unset headers
-        assert!(rules.unset.contains(&"X-Powered-By".to_string()));
-        assert!(rules.unset.contains(&"Via".to_string()));
-        assert!(rules.unset.contains(&"x-varnish".to_string()));
+        assert!(rules.unset.iter().any(|i| i == "X-Powered-By"));
+        assert!(rules.unset.iter().any(|i| i == "Via"));
+        assert!(rules.unset.iter().any(|i| i == "x-varnish"));
 
         assert!(rules.merge.is_empty());
     }

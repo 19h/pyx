@@ -355,6 +355,13 @@ fn parse_range(range_header: &str, file_size: u64) -> Result<Option<(u64, u64)>,
     Ok(Some((start, end.min(file_size - 1))))
 }
 
+#[cfg(fuzzing)]
+pub fn fuzz_range(header: &str, size: u64) {
+    if let Ok(Some((start, end))) = parse_range(header, size) {
+        assert!(start <= end && end < size, "{header:?} of {size}: {start}-{end}");
+    }
+}
+
 /// Directory entry for listing
 struct DirEntry {
     name: OsString,
@@ -1249,7 +1256,7 @@ mod tests {
         // Large file
         let large_size = 10_000_000_000u64; // 10GB
         assert_eq!(parse_range("bytes=0-999", large_size), Some((0, 999)));
-        assert_eq!(parse_range(&format!("bytes=-1000"), large_size), Some((large_size - 1000, large_size - 1)));
+        assert_eq!(parse_range("bytes=-1000", large_size), Some((large_size - 1000, large_size - 1)));
     }
 
     // =====================================================================

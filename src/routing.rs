@@ -4,6 +4,7 @@
 //! supporting exact matches, prefix matches, and the h2o-style
 //! longest-prefix-wins matching behavior.
 
+use http::HeaderMap;
 use crate::config::{HeaderRules, MinifyConfig, ResolvedBasicAuth, ResolvedHost, RouteAction};
 use crate::request_path::MatchKey;
 use ahash::AHashMap;
@@ -121,6 +122,36 @@ pub(crate) fn split_host(host: &str) -> (String, Option<u16>) {
     };
     let name = name.strip_suffix('.').unwrap_or(name);
     (name.to_ascii_lowercase(), port)
+}
+
+/// The request names its host in a way that pyx and an upstream could read differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Bad Request")]
+pub struct InvalidHost;
+
+/// The host a request is for: from the URI (HTTP/2 and 3, absolute targets), else from the
+/// Host header. Empty if there is none.
+pub fn request_host<'a>(uri: &'a http::Uri, headers: &'a HeaderMap) -> Result<&'a str, InvalidHost> {
+    let mut lines = headers.get_all(http::header::HOST).iter();
+    let line = lines.next();
+    if lines.next().is_some() {
+        return Err(InvalidHost);
+    }
+    let host = match (uri.authority(), line) {
+        (Some(authority), _) => authority.as_str(),
+        (None, Some(line)) => line.to_str().map_err(|_| InvalidHost)?,
+        (None, None) => "",
+    };
+    let port = match host.rsplit_once(':') {
+        Some((_, port)) if !port.contains(']') => port,
+        _ => "",
+    };
+    let valid_port = port.bytes().all(|b| b.is_ascii_digit())
+        && (port.is_empty() || port.parse::<u16>().is_ok());
+    if host.contains('@') || !valid_port {
+        return Err(InvalidHost);
+    }
+    Ok(host)
 }
 
 struct HostEntry {

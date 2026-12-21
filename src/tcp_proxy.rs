@@ -190,6 +190,16 @@ fn sniff_client_hello(start: &[u8]) -> Option<bool> {
     (start.len() >= 6).then(|| looks_like_tls_client_hello(start))
 }
 
+#[cfg(fuzzing)]
+pub fn fuzz_client_hello(data: &[u8]) {
+    let start = &data[..data.len().min(6)];
+    match sniff_client_hello(start) {
+        // Must not wait for more bytes than fit in the buffer
+        None => assert!(start.len() < 6),
+        Some(answer) => assert_eq!(answer, looks_like_tls_client_hello(start)),
+    }
+}
+
 /// Whether the client opens with TLS. Leaves the data in the socket.
 async fn client_speaks_tls(stream: &TcpStream) -> bool {
     let mut start = [0u8; 6];

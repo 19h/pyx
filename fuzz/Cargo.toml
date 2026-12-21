@@ -1,0 +1,74 @@
+[package]
+name = "pyx-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+http = "1"
+http-body-util = "0.1"
+libfuzzer-sys = "0.4"
+pyx = { path = ".." }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt"] }
+
+[[bin]]
+name = "request_path"
+path = "fuzz_targets/request_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "range_header"
+path = "fuzz_targets/range_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upstream_url"
+path = "fuzz_targets/upstream_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_hello"
+path = "fuzz_targets/client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_header"
+path = "fuzz_targets/host_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "header_rules"
+path = "fuzz_targets/header_rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "minify_html"
+path = "fuzz_targets/minify_html.rs"
+test = false
+doc = false
+bench = false

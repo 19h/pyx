@@ -371,6 +371,10 @@ fn parse_upstream_url(upstream: &str, request_uri: &Uri) -> Result<String, Proxy
 
     // Get the request path
     let request_path = request_uri.path();
+    if !request_path.starts_with('/') {
+        // "*" would become part of the host name
+        return Err(ProxyError::Request("Invalid request target".to_string()));
+    }
 
     // Combine paths intelligently
     // If upstream ends with specific path (not just /), use that path
@@ -395,6 +399,19 @@ fn parse_upstream_url(upstream: &str, request_uri: &Uri) -> Result<String, Proxy
         .unwrap_or_default();
 
     Ok(format!("{}://{}{}{}", scheme, authority, final_path, query))
+}
+
+#[cfg(fuzzing)]
+pub fn fuzz_upstream(upstream: &str, target: &str, host: &str) {
+    let _ = validate_host_header(host);
+    let Ok(target) = target.parse::<Uri>() else { return };
+    if let Ok(url) = parse_upstream_url(upstream, &target) {
+        // The request must go to the configured server, whatever the client asks for.
+        let configured: Uri = upstream.parse().unwrap();
+        if let Ok(url) = url.parse::<Uri>() {
+            assert_eq!(url.authority(), configured.authority());
+        }
+    }
 }
 
 /// Collect a body of unknown length, up to `max_size`
@@ -563,14 +580,13 @@ fn add_forwarded_headers(headers: &mut HeaderMap, client_scheme: &str, original_
     }
 
     // X-Forwarded-Host from ORIGINAL client host (not the possibly-modified Host header)
-    if let Some(orig_host) = original_host {
-        if let Ok(value) = HeaderValue::from_str(orig_host) {
+    if let Some(orig_host) = original_host
+        && let Ok(value) = HeaderValue::from_str(orig_host) {
             headers.insert(
                 HeaderName::from_static("x-forwarded-host"),
                 value,
             );
         }
-    }
 }
 
 /// Remove hop-by-hop headers

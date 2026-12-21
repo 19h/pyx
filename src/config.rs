@@ -1079,7 +1079,7 @@ impl HeaderRules {
         for (name, value) in &result.merge {
             merge_map
                 .entry(name.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(value.clone());
         }
 
@@ -1087,7 +1087,7 @@ impl HeaderRules {
         for (name, value) in &other.merge {
             merge_map
                 .entry(name.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(value.clone());
         }
 
@@ -1393,7 +1393,7 @@ impl Config {
 
             // Sort paths by length descending for longest-prefix matching
             let mut paths: Vec<_> = host_config.paths.iter().collect();
-            paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
 
             for (path, path_config) in paths {
                 let context = format!("{host_name}{path}");
@@ -2531,18 +2531,15 @@ hosts:
         // /api should inherit global preserve-host: ON
         // /external should override to OFF
         for route in &host.routes {
-            match &route.action {
-                RouteAction::Proxy {
+            if let RouteAction::Proxy {
                     preserve_host,
                     upstream,
-                } => {
-                    if upstream.contains("api") {
-                        assert!(*preserve_host, "api should preserve host");
-                    } else {
-                        assert!(!*preserve_host, "external should not preserve host");
-                    }
+                } = &route.action {
+                if upstream.contains("api") {
+                    assert!(*preserve_host, "api should preserve host");
+                } else {
+                    assert!(!*preserve_host, "external should not preserve host");
                 }
-                _ => {}
             }
         }
     }

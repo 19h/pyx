@@ -39,11 +39,10 @@ pub fn install(options: InstallOptions) -> anyhow::Result<()> {
             options.config_file.display()
         )
     })?;
-    if let Some(user) = &options.user {
-        if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) {
+    if let Some(user) = &options.user
+        && (user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))) {
             bail!("invalid user name '{user}'");
         }
-    }
     let unit = render_unit(&unit_name, &binary, &config_file, options.user.as_deref());
 
     fs::create_dir_all(&options.unit_dir).with_context(|| {
@@ -79,16 +78,14 @@ pub fn remove(options: RemoveOptions) -> anyhow::Result<()> {
     let unit_path = options.unit_dir.join(&unit_name);
 
     // Both fail if the unit is not loaded, which must not keep the file from being removed.
-    if options.stop {
-        if let Err(error) = run_systemctl(&["stop", &unit_name]) {
+    if options.stop
+        && let Err(error) = run_systemctl(&["stop", &unit_name]) {
             eprintln!("Continuing: {error}");
         }
-    }
-    if options.disable {
-        if let Err(error) = run_systemctl(&["disable", &unit_name]) {
+    if options.disable
+        && let Err(error) = run_systemctl(&["disable", &unit_name]) {
             eprintln!("Continuing: {error}");
         }
-    }
 
     match fs::remove_file(&unit_path) {
         Ok(()) => println!("Removed {}", unit_path.display()),

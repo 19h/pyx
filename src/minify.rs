@@ -69,6 +69,10 @@ pub async fn minify_html_response(method: &Method, response: Response<Body>) -> 
     }
 
     let page = page.freeze();
+    // The minifier panics on other encodings.
+    if std::str::from_utf8(&page).is_err() {
+        return Response::from_parts(parts, full_body(page));
+    }
     let source = page.clone();
     // CPU-bound, so keep it off the async threads. A panic comes back as an error.
     let minified = tokio::task::spawn_blocking(move || {

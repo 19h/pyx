@@ -17,7 +17,7 @@ use crate::proxy::{
     ProxyConfig, ProxyError, ProxyRoute, ReverseProxy, WebSocketUpgradeResult, bidirectional_copy,
     is_websocket_upgrade,
 };
-use crate::routing::{MatchResult, Router, split_host};
+use crate::routing::{MatchResult, Router, request_host, split_host};
 use crate::tls::{ALPN_H2, ALPN_HTTP11, NegotiatedProtocol, TlsManager};
 use crate::{Body, BoxError, full_body};
 use http::{HeaderValue, Request, Response, StatusCode, header};
@@ -162,11 +162,10 @@ impl Server {
             let (hostname, _) = split_host(host_name);
             if ssl.letsencrypt.is_on() {
                 debug!("Certificate for {} is managed by Let's Encrypt", hostname);
-            } else if let (Some(cert), Some(key)) = (&ssl.certificate_file, &ssl.key_file) {
-                if let Err(e) = self.tls_manager.load_cert(&hostname, cert, key) {
+            } else if let (Some(cert), Some(key)) = (&ssl.certificate_file, &ssl.key_file)
+                && let Err(e) = self.tls_manager.load_cert(&hostname, cert, key) {
                     error!("Failed to load TLS certificate for {}: {}", hostname, e);
                 }
-            }
         }
     }
 
@@ -481,23 +480,18 @@ impl Server {
             }
         }
 
-        // HTTP/2 uses :authority pseudo-header, HTTP/1.1 uses Host header
-        let host = request
-            .uri()
-            .authority()
-            .map(|a| a.as_str())
-            .or_else(|| {
-                request
-                    .headers()
-                    .get(header::HOST)
-                    .and_then(|h: &HeaderValue| h.to_str().ok())
-            })
-            .unwrap_or("");
+        let host = match request_host(request.uri(), request.headers()) {
+            Ok(host) => host,
+            Err(e) => {
+                let resp = error_response(StatusCode::BAD_REQUEST, &e.to_string());
+                return Ok(resp.map(|body| body.map_err(|e| match e {}).boxed()));
+            }
+        };
 
         let path = request.uri().path();
 
-        if let Some(acme_manager) = &self.acme_manager {
-            if let Some(body) = acme_manager.challenge_response(path) {
+        if let Some(acme_manager) = &self.acme_manager
+            && let Some(body) = acme_manager.challenge_response(path) {
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/plain")
@@ -505,7 +499,6 @@ impl Server {
                     .unwrap();
                 return Ok(response);
             }
-        }
 
         trace!(
             "Request: {} {} {} from {}",

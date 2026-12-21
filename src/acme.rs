@@ -117,8 +117,8 @@ impl AcmeManager {
 
     pub fn load_cached_certificates(&self) {
         for domain in &self.domains {
-            if domain.cert_path.exists() && domain.key_path.exists() {
-                if let Err(err) = self.tls_manager.load_cert(
+            if domain.cert_path.exists() && domain.key_path.exists()
+                && let Err(err) = self.tls_manager.load_cert(
                     &domain.hostname,
                     &domain.cert_path,
                     &domain.key_path,
@@ -128,7 +128,6 @@ impl AcmeManager {
                         domain.hostname, err
                     );
                 }
-            }
         }
     }
 

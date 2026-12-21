@@ -11,7 +11,7 @@ use crate::middleware::{
 };
 use crate::minify::minify_html_response;
 use crate::proxy::{ProxyError, ProxyRoute, ReverseProxy};
-use crate::routing::{MatchResult, Router};
+use crate::routing::{MatchResult, Router, request_host};
 use crate::server::static_files::{StaticFileConfig, serve_static};
 use crate::tls::TlsManager;
 use crate::{Body, BoxError};
@@ -295,33 +295,31 @@ where
     S: h3::quic::BidiStream<Bytes> + Send + 'static,
 {
     // SECURITY: everything below must see the same path that is authorised.
-    match crate::request_path::normalize_uri(request.uri()) {
-        Ok(uri) => *request.uri_mut() = uri,
-        Err(e) => {
+    let path_and_host = crate::request_path::normalize_uri(request.uri())
+        .map_err(|e| e.to_string())
+        .and_then(|uri| {
+            let host = request_host(&uri, request.headers()).map_err(|e| e.to_string())?;
+            let host = host.to_string();
+            Ok((uri, host))
+        });
+    let host = match path_and_host {
+        Ok((uri, host)) => {
+            *request.uri_mut() = uri;
+            host
+        }
+        Err(message) => {
             let response = Response::builder()
                 .status(StatusCode::BAD_REQUEST)
                 .body(())
                 .unwrap();
             stream.send_response(response).await?;
-            stream.send_data(Bytes::from(e.to_string())).await?;
+            stream.send_data(Bytes::from(message)).await?;
             stream.finish().await?;
             return Ok(());
         }
-    }
+    };
 
-    // :authority is held in the URI; clients may send Host instead.
-    let host = request
-        .uri()
-        .authority()
-        .map(|a| a.as_str())
-        .or_else(|| {
-            request
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|h| h.to_str().ok())
-        })
-        .unwrap_or("");
-
+    let host = host.as_str();
     let path = request.uri().path();
 
     trace!(

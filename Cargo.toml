@@ -84,6 +84,10 @@ rcgen = { version = "0.14", features = ["x509-parser"] }
 tempfile = "3.14"
 criterion = { version = "0.5", features = ["async_tokio"] }
 
+# Set by cargo-fuzz
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
