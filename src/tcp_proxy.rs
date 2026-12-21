@@ -9,9 +9,6 @@
 
 use crate::config::{ResolvedBackend, ResolvedHealthConfig, ResolvedTcpListener, ResolvedTcpTlsConfig};
 use parking_lot::RwLock;
-use rustls_pemfile::{certs, private_key};
-use std::fs::File;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -184,21 +181,8 @@ fn looks_like_tls_client_hello(hdr: &[u8]) -> bool {
 
 /// Load TLS server configuration from certificate and key files
 fn load_tls_config(tls_config: &ResolvedTcpTlsConfig) -> anyhow::Result<Arc<rustls::ServerConfig>> {
-    let cert_file = File::open(&tls_config.cert_path)?;
-    let key_file = File::open(&tls_config.key_path)?;
-
-    let mut cert_reader = BufReader::new(cert_file);
-    let mut key_reader = BufReader::new(key_file);
-
-    let certs: Vec<_> = certs(&mut cert_reader)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let key = private_key(&mut key_reader)?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in {}", tls_config.key_path.display()))?;
-
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let (certs, key) = crate::tls::load_cert_files(&tls_config.cert_path, &tls_config.key_path)?;
+    let config = crate::tls::server_config_builder()?.with_single_cert(certs, key)?;
 
     Ok(Arc::new(config))
 }

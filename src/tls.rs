@@ -16,12 +16,10 @@
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::ServerConfig;
 use std::fmt;
-use std::fs::File;
-use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -178,7 +176,8 @@ impl TlsManager {
         cert_path: P,
         key_path: P,
     ) -> anyhow::Result<()> {
-        let certified_key = load_certified_key(cert_path.as_ref(), key_path.as_ref())?;
+        let (certs, key) = load_cert_files(cert_path.as_ref(), key_path.as_ref())?;
+        let certified_key = certified_key(certs, key)?;
         let certified_key = Arc::new(certified_key);
 
         self.resolver.add_cert(hostname, certified_key.clone());
@@ -199,7 +198,8 @@ impl TlsManager {
         cert_pem: &str,
         key_pem: &str,
     ) -> anyhow::Result<()> {
-        let certified_key = load_certified_key_from_pem(cert_pem, key_pem)?;
+        let certs = parse_certs(cert_pem.as_bytes())?;
+        let certified_key = certified_key(certs, parse_private_key(key_pem.as_bytes())?)?;
         let certified_key = Arc::new(certified_key);
 
         self.resolver.add_cert(hostname, certified_key.clone());
@@ -214,8 +214,7 @@ impl TlsManager {
 
     /// Build the server configuration with ALPN support for HTTP/2
     pub fn build_server_config(&self) -> anyhow::Result<Arc<ServerConfig>> {
-        let mut config = ServerConfig::builder()
-            .with_no_client_auth()
+        let mut config = server_config_builder()?
             .with_cert_resolver(self.resolver.clone());
 
         // Enable ALPN for HTTP/2 and HTTP/1.1
@@ -227,8 +226,7 @@ impl TlsManager {
 
     /// Build the server configuration with HTTP/1.1 only (no HTTP/2)
     pub fn build_server_config_http1_only(&self) -> anyhow::Result<Arc<ServerConfig>> {
-        let mut config = ServerConfig::builder()
-            .with_no_client_auth()
+        let mut config = server_config_builder()?
             .with_cert_resolver(self.resolver.clone());
 
         // Only advertise HTTP/1.1
@@ -239,8 +237,7 @@ impl TlsManager {
 
     /// Build the TLS configuration for HTTP/3
     pub fn build_server_config_http3(&self) -> anyhow::Result<ServerConfig> {
-        let mut config = ServerConfig::builder()
-            .with_no_client_auth()
+        let mut config = server_config_builder()?
             .with_cert_resolver(self.resolver.clone());
         config.alpn_protocols = vec![crate::http3::ALPN_H3.to_vec()];
         Ok(config)
@@ -262,79 +259,67 @@ impl TlsManager {
     }
 }
 
+/// The crypto provider for all TLS and QUIC connections
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Start a server configuration without client certificates
+pub fn server_config_builder()
+-> anyhow::Result<rustls::ConfigBuilder<ServerConfig, rustls::server::WantsServerCert>> {
+    Ok(ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth())
+}
+
+/// Parse a certificate chain. One broken certificate makes the whole chain invalid.
+pub fn parse_certs(pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let certs = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("invalid certificate: {}", e))?;
+    if certs.is_empty() {
+        anyhow::bail!("No certificates found");
+    }
+    Ok(certs)
+}
+
+/// Parse the first private key (PKCS#1, PKCS#8 or SEC1)
+pub fn parse_private_key(pem: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_slice(pem).map_err(|e| match e {
+        rustls::pki_types::pem::Error::NoItemsFound => anyhow::anyhow!("No private key found"),
+        e => anyhow::anyhow!("invalid private key: {}", e),
+    })
+}
+
 /// Load a certificate chain and private key
-fn load_certified_key(
+pub fn load_cert_files(
     cert_path: &Path,
     key_path: &Path,
-) -> anyhow::Result<rustls::sign::CertifiedKey> {
-    // Load certificates
-    let cert_file = File::open(cert_path)
-        .map_err(|e| anyhow::anyhow!("Failed to open cert file {:?}: {}", cert_path, e))?;
-    let mut cert_reader = BufReader::new(cert_file);
-
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .filter_map(|r| r.ok())
-        .collect();
-
-    if certs.is_empty() {
-        anyhow::bail!("No certificates found in {:?}", cert_path);
-    }
-
-    // Load private key
-    let key_file = File::open(key_path)
-        .map_err(|e| anyhow::anyhow!("Failed to open key file {:?}: {}", key_path, e))?;
-    let mut key_reader = BufReader::new(key_file);
-
-    let key = load_private_key(&mut key_reader)?;
-
-    // Create signing key
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
-        .map_err(|e| anyhow::anyhow!("Invalid private key: {:?}", e))?;
-
-    Ok(rustls::sign::CertifiedKey::new(certs, signing_key))
+) -> anyhow::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|e| anyhow::anyhow!("Failed to open {:?}: {}", path, e))
+    };
+    let certs =
+        parse_certs(&read(cert_path)?).map_err(|e| anyhow::anyhow!("{:?}: {}", cert_path, e))?;
+    let key = parse_private_key(&read(key_path)?)
+        .map_err(|e| anyhow::anyhow!("{:?}: {}", key_path, e))?;
+    Ok((certs, key))
 }
 
-/// Load a certificate chain and private key from PEM strings
-fn load_certified_key_from_pem(
-    cert_pem: &str,
-    key_pem: &str,
+fn certified_key(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
 ) -> anyhow::Result<rustls::sign::CertifiedKey> {
-    let mut cert_reader = BufReader::new(Cursor::new(cert_pem.as_bytes()));
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .filter_map(|r| r.ok())
-        .collect();
-
-    if certs.is_empty() {
-        anyhow::bail!("No certificates found in PEM data");
-    }
-
-    let mut key_reader = BufReader::new(Cursor::new(key_pem.as_bytes()));
-    let key = load_private_key(&mut key_reader)?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| anyhow::anyhow!("Invalid private key: {:?}", e))?;
-
-    Ok(rustls::sign::CertifiedKey::new(certs, signing_key))
-}
-
-/// Load a private key from a PEM file
-fn load_private_key<R: std::io::BufRead>(reader: &mut R) -> anyhow::Result<PrivateKeyDer<'static>> {
-    loop {
-        match rustls_pemfile::read_one(reader)? {
-            Some(rustls_pemfile::Item::Pkcs1Key(key)) => {
-                return Ok(PrivateKeyDer::Pkcs1(key));
-            }
-            Some(rustls_pemfile::Item::Pkcs8Key(key)) => {
-                return Ok(PrivateKeyDer::Pkcs8(key));
-            }
-            Some(rustls_pemfile::Item::Sec1Key(key)) => {
-                return Ok(PrivateKeyDer::Sec1(key));
-            }
-            None => break,
-            _ => continue,
+    let certified = rustls::sign::CertifiedKey::new(certs, signing_key);
+    match certified.keys_match() {
+        // Unknown means that the key type cannot be compared
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {
+            Ok(certified)
         }
+        Err(e) => anyhow::bail!("certificate and key do not belong together: {}", e),
     }
-
-    anyhow::bail!("No private key found")
 }
 
 #[cfg(test)]
@@ -448,8 +433,7 @@ mod tests {
 
     #[test]
     fn test_load_private_key_empty_reader() {
-        let mut reader = std::io::BufReader::new(std::io::Cursor::new(Vec::<u8>::new()));
-        let result = load_private_key(&mut reader);
+        let result = parse_private_key(b"");
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No private key found"));
@@ -458,8 +442,7 @@ mod tests {
     #[test]
     fn test_load_private_key_invalid_pem() {
         let invalid_data = b"not a valid PEM file";
-        let mut reader = std::io::BufReader::new(std::io::Cursor::new(invalid_data.to_vec()));
-        let result = load_private_key(&mut reader);
+        let result = parse_private_key(invalid_data);
 
         assert!(result.is_err());
     }
@@ -530,13 +513,27 @@ mod tests {
 
     #[test]
     fn test_manager_build_server_config() {
-        // Install the ring crypto provider for this test
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         let manager = TlsManager::new();
 
         // Should be able to build config even without certs (will fail on actual use)
         let config = manager.build_server_config();
         assert!(config.is_ok());
+    }
+
+    #[test]
+    fn broken_chains_and_foreign_keys_are_refused() {
+        let generate = || rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let (a, b) = (generate(), generate());
+        let load = |cert: &str, key: &str| TlsManager::new().load_cert_pem("a.test", cert, key);
+        let (cert, key) = (a.cert.pem(), a.signing_key.serialize_pem());
+
+        load(&cert, &key).unwrap();
+        load(&format!("{cert}{}", b.cert.pem()), &key).unwrap();
+        let error = load(&cert, &b.signing_key.serialize_pem()).unwrap_err().to_string();
+        assert!(error.contains("do not belong together"), "{error}");
+        let broken = "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n";
+        assert!(load(&format!("{cert}{broken}"), &key).is_err());
+        assert!(load("", &key).is_err());
     }
 }

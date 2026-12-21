@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # rkyv, through minify-html's CSS minifier (source maps). It concerns reading untrusted
+    # rkyv archives, which pyx never does. No compatible fixed version exists yet.
+    "RUSTSEC-2026-0235",
+]

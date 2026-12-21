@@ -150,7 +150,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let args = Args::parse();
 
-    // Initialize TLS crypto provider (required for outbound HTTPS connections)
+    // Needed by libraries that do not take a provider, such as the ACME client
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");

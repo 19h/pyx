@@ -24,7 +24,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+use rustls::{ClientConfig, RootCertStore};
 
 /// Check if a request is a WebSocket upgrade request
 pub fn is_websocket_upgrade<B>(request: &Request<B>) -> bool {
@@ -78,9 +78,9 @@ fn build_client(http2: bool) -> UpstreamClient {
 
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let tls = ClientConfig::builder_with_provider(crate::tls::crypto_provider())
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
+        .expect("the provider supports the default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
 

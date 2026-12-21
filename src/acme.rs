@@ -9,7 +9,6 @@ use instant_acme::{
     NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use std::fs;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -313,12 +312,8 @@ fn restrict_permissions(path: &Path) -> std::io::Result<()> {
 }
 
 fn certificate_not_after(path: &Path) -> anyhow::Result<SystemTime> {
-    let cert_file = fs::File::open(path)?;
-    let mut reader = BufReader::new(cert_file);
-    let cert = rustls_pemfile::certs(&mut reader)
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("certificate file has no certificates"))??;
-    let (_, parsed) = X509Certificate::from_der(cert.as_ref())
+    let certs = crate::tls::parse_certs(&fs::read(path)?)?;
+    let (_, parsed) = X509Certificate::from_der(certs[0].as_ref())
         .map_err(|err| anyhow::anyhow!("failed to parse certificate: {}", err))?;
     let ts = parsed.validity().not_after.timestamp();
     if ts < 0 {
