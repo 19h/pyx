@@ -7,25 +7,25 @@ pub mod static_files;
 
 use crate::acme::AcmeManager;
 use crate::config::{HeaderRules, ResolvedConfig, RouteAction};
-use crate::limits::ConnectionLimits;
+use crate::limits::{ConnectionGuard, ConnectionLimits};
+use crate::minify::minify_html_response;
 use crate::middleware::{
     apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
     error_response, is_basic_auth_authorized, redirect_response, status_response,
 };
 use crate::proxy::{
-    ProxyConfig, ProxyError, ReverseProxy, WebSocketUpgradeResult, bidirectional_copy,
+    ProxyConfig, ProxyError, ProxyRoute, ReverseProxy, WebSocketUpgradeResult, bidirectional_copy,
     is_websocket_upgrade,
 };
 use crate::routing::{MatchResult, Router, split_host};
 use crate::tls::{NegotiatedProtocol, TlsManager};
-use bytes::Bytes;
+use crate::{Body, BoxError, full_body};
 use http::{HeaderValue, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use minify_html::{Cfg, minify};
 use static_files::{StaticFileConfig, serve_static};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -47,8 +47,15 @@ pub struct ServerStats {
     pub errors: AtomicU64,
 }
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type Body = BoxBody<Bytes, BoxError>;
+/// What request handling needs to know about the client connection
+#[derive(Clone)]
+struct ClientConnection {
+    /// Listener that accepted the connection
+    listener: SocketAddr,
+    peer: SocketAddr,
+    /// Keeps the connection counted, also after it turns into a WebSocket tunnel
+    guard: Arc<ConnectionGuard>,
+}
 
 /// Main HTTP server
 pub struct Server {
@@ -216,7 +223,7 @@ impl Server {
             };
 
             let guard = match self.limits.acquire(peer_addr.ip()) {
-                Ok(guard) => guard,
+                Ok(guard) => Arc::new(guard),
                 Err(e) => {
                     warn!("Rejecting {}: {}", peer_addr, e);
                     continue;
@@ -229,17 +236,22 @@ impl Server {
 
             let server = Arc::clone(&self);
             let tls_acceptor = tls_acceptor.clone();
+            let client = ClientConnection {
+                listener: addr,
+                peer: peer_addr,
+                guard,
+            };
 
             tokio::spawn(async move {
                 let result = if let Some(acceptor) = tls_acceptor {
                     server
                         .clone()
-                        .handle_tls_connection(stream, addr, peer_addr, acceptor)
+                        .handle_tls_connection(stream, client, acceptor)
                         .await
                 } else {
                     server
                         .clone()
-                        .handle_connection(stream, addr, peer_addr)
+                        .handle_connection(stream, client)
                         .await
                 };
 
@@ -252,7 +264,6 @@ impl Server {
                     .stats
                     .active_connections
                     .fetch_sub(1, Ordering::Relaxed);
-                drop(guard);
             });
         }
     }
@@ -261,8 +272,7 @@ impl Server {
     async fn handle_connection(
         self: Arc<Self>,
         stream: TcpStream,
-        listener: SocketAddr,
-        peer_addr: SocketAddr,
+        client: ClientConnection,
     ) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
 
@@ -279,21 +289,7 @@ impl Server {
             .serve_connection(
                 io,
                 service_fn(move |req| {
-                    let server = Arc::clone(&server);
-                    // Per-request timeout (2 minutes) - but WebSocket upgrades bypass this
-                    async move {
-                        tokio::time::timeout(
-                            Duration::from_secs(120),
-                            server.handle_request(req, listener, peer_addr, false),
-                        )
-                        .await
-                        .unwrap_or_else(|_| {
-                            Ok(
-                                error_response(StatusCode::REQUEST_TIMEOUT, "Request timeout")
-                                    .map(|body| body.map_err(|e| match e {}).boxed()),
-                            )
-                        })
-                    }
+                    Arc::clone(&server).handle_request(req, client.clone(), false)
                 }),
             )
             .with_upgrades()
@@ -306,8 +302,7 @@ impl Server {
     async fn handle_tls_connection(
         self: Arc<Self>,
         stream: TcpStream,
-        listener: SocketAddr,
-        peer_addr: SocketAddr,
+        client: ClientConnection,
         acceptor: TlsAcceptor,
     ) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
@@ -335,7 +330,7 @@ impl Server {
         if !self.config.http2.enabled {
             // HTTP/2 disabled, always use HTTP/1.1
             return self
-                .handle_http1_tls_connection(tls_stream, listener, peer_addr)
+                .handle_http1_tls_connection(tls_stream, client)
                 .await;
         }
 
@@ -345,12 +340,12 @@ impl Server {
             NegotiatedProtocol::from_alpn(conn.alpn_protocol())
         };
 
-        trace!("TLS connection from {} using {:?}", peer_addr, protocol);
+        trace!("TLS connection from {} using {:?}", client.peer, protocol);
 
         match protocol {
-            NegotiatedProtocol::H2 => self.handle_http2_connection(tls_stream, listener, peer_addr).await,
+            NegotiatedProtocol::H2 => self.handle_http2_connection(tls_stream, client).await,
             NegotiatedProtocol::Http1 => {
-                self.handle_http1_tls_connection(tls_stream, listener, peer_addr)
+                self.handle_http1_tls_connection(tls_stream, client)
                     .await
             }
         }
@@ -360,8 +355,7 @@ impl Server {
     async fn handle_http1_tls_connection<S>(
         self: Arc<Self>,
         tls_stream: S,
-        listener: SocketAddr,
-        peer_addr: SocketAddr,
+        client: ClientConnection,
     ) -> anyhow::Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -379,21 +373,7 @@ impl Server {
             .serve_connection(
                 io,
                 service_fn(move |req| {
-                    let server = Arc::clone(&server);
-                    // Per-request timeout (2 minutes) - but WebSocket upgrades bypass this
-                    async move {
-                        tokio::time::timeout(
-                            Duration::from_secs(120),
-                            server.handle_request(req, listener, peer_addr, true),
-                        )
-                        .await
-                        .unwrap_or_else(|_| {
-                            Ok(
-                                error_response(StatusCode::REQUEST_TIMEOUT, "Request timeout")
-                                    .map(|body| body.map_err(|e| match e {}).boxed()),
-                            )
-                        })
-                    }
+                    Arc::clone(&server).handle_request(req, client.clone(), true)
                 }),
             )
             .with_upgrades()
@@ -406,8 +386,7 @@ impl Server {
     async fn handle_http2_connection<S>(
         self: Arc<Self>,
         stream: S,
-        listener: SocketAddr,
-        peer_addr: SocketAddr,
+        client: ClientConnection,
     ) -> anyhow::Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -433,21 +412,7 @@ impl Server {
             .serve_connection(
                 io,
                 service_fn(move |req| {
-                    let server = Arc::clone(&server);
-                    // Per-request timeout (2 minutes)
-                    async move {
-                        tokio::time::timeout(
-                            Duration::from_secs(120),
-                            server.handle_request(req, listener, peer_addr, true),
-                        )
-                        .await
-                        .unwrap_or_else(|_| {
-                            Ok(
-                                error_response(StatusCode::REQUEST_TIMEOUT, "Request timeout")
-                                    .map(|body| body.map_err(|e| match e {}).boxed()),
-                            )
-                        })
-                    }
+                    Arc::clone(&server).handle_request(req, client.clone(), true)
                 }),
             )
             .await?;
@@ -459,8 +424,7 @@ impl Server {
     async fn handle_request(
         self: Arc<Self>,
         mut request: Request<Incoming>,
-        listener: SocketAddr,
-        peer_addr: SocketAddr,
+        client: ClientConnection,
         is_tls: bool,
     ) -> Result<Response<Body>, Infallible> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
@@ -495,7 +459,7 @@ impl Server {
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/plain")
-                    .body(Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed())
+                    .body(full_body(body))
                     .unwrap();
                 return Ok(response);
             }
@@ -506,11 +470,11 @@ impl Server {
             request.method(),
             host,
             path,
-            peer_addr
+            client.peer
         );
 
         // Route the request
-        let result = match self.router.route(listener, host, path) {
+        let result = match self.router.route(client.listener, host, path) {
             Some(r) => r,
             None => {
                 debug!("No route for {} {}", host, path);
@@ -531,8 +495,9 @@ impl Server {
 
         // Execute the action
         let client_scheme = if is_tls { "https" } else { "http" };
+        let method = request.method().clone();
         let mut response = match self
-            .execute_action(request, &result, peer_addr, client_scheme)
+            .execute_action(request, &result, &client, client_scheme)
             .await
         {
             Ok(r) => r,
@@ -547,7 +512,7 @@ impl Server {
         };
 
         if result.minify.as_ref().map(|m| m.html).unwrap_or(false) {
-            response = Self::minify_html_response(response).await;
+            response = minify_html_response(&method, response).await;
         }
 
         Ok(response)
@@ -558,7 +523,7 @@ impl Server {
         &self,
         request: Request<Incoming>,
         route: &MatchResult,
-        peer_addr: SocketAddr,
+        client: &ClientConnection,
         client_scheme: &str,
     ) -> Result<Response<Body>, ProxyError> {
         match &route.action {
@@ -613,205 +578,72 @@ impl Server {
                 upstream,
                 preserve_host,
             } => {
-                let merged_response_headers = self.global_headers.merge_with(&route.headers);
+                let response_headers = self.global_headers.merge_with(&route.headers);
+                let proxy_route = ProxyRoute {
+                    upstream,
+                    preserve_host: *preserve_host,
+                    proxy_headers: &route.proxy_headers,
+                    response_headers: &response_headers,
+                    client_ip: client.peer.ip(),
+                    client_scheme,
+                };
 
-                // Check if this is a WebSocket upgrade request
                 if is_websocket_upgrade(&request) {
-                    trace!(
-                        "WebSocket upgrade request from {} to {}",
-                        peer_addr, upstream
-                    );
-
-                    // Extract info we need from the request BEFORE getting the OnUpgrade
-                    let method = request.method().clone();
-                    let uri = request.uri().clone();
-                    let request_headers = request.headers().clone();
-
-                    // Get the OnUpgrade from the request - this consumes the request
-                    let on_upgrade = hyper::upgrade::on(request);
-
-                    // Handle WebSocket upgrade with the extracted info
-                    let result = self
-                        .proxy
-                        .proxy_websocket_with_info(
-                            method,
-                            &uri,
-                            &request_headers,
-                            upstream,
-                            *preserve_host,
-                            &route.proxy_headers,
-                            Some(peer_addr.ip()),
-                            client_scheme,
-                        )
-                        .await?;
-
-                    return match result {
-                        WebSocketUpgradeResult::Upgraded {
-                            headers,
-                            upstream: mut upstream_conn,
-                        } => {
-                            // Build a 101 Switching Protocols response
-                            // with the handshake headers of the upstream
-                            let mut response = Response::new(
-                                Full::new(Bytes::new()).map_err(|e| match e {}).boxed(),
-                            );
-                            *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                            *response.headers_mut() = headers;
-                            response
-                                .headers_mut()
-                                .entry(header::UPGRADE)
-                                .or_insert(HeaderValue::from_static("websocket"));
-
-                            debug!(
-                                "WebSocket upgrade to {} successful, starting tunnel",
-                                upstream
-                            );
-
-                            // Spawn a task to handle the bidirectional copy after upgrade completes
-                            let upstream_str = upstream.clone();
-                            tokio::spawn(async move {
-                                // Wait for the client upgrade to complete
-                                match on_upgrade.await {
-                                    Ok(upgraded) => {
-                                        let client = TokioIo::new(upgraded);
-                                        // Bidirectionally copy data between client and upstream
-                                        match bidirectional_copy(client, &mut *upstream_conn).await
-                                        {
-                                            Ok((sent, recv)) => {
-                                                debug!(
-                                                    "WebSocket tunnel to {} closed (sent: {}, recv: {})",
-                                                    upstream_str, sent, recv
-                                                );
-                                            }
-                                            Err(e) => {
-                                                debug!(
-                                                    "WebSocket tunnel to {} error: {}",
-                                                    upstream_str, e
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn!("WebSocket client upgrade failed: {}", e);
-                                    }
-                                }
-                            });
-
-                            Ok(response)
-                        }
-                        WebSocketUpgradeResult::Rejected {
-                            status,
-                            headers,
-                            body,
-                        } => {
-                            // Upstream rejected the upgrade - return their response
-                            debug!(
-                                "WebSocket upgrade to {} rejected with status {}",
-                                upstream, status
-                            );
-                            let mut builder = Response::builder().status(status);
-                            for (name, value) in headers.iter() {
-                                builder = builder.header(name.clone(), value.clone());
-                            }
-                            let response = builder
-                                .body(Full::new(body).map_err(|e| match e {}).boxed())
-                                .unwrap();
-                            Ok(response)
-                        }
-                    };
+                    return self.proxy_websocket(request, proxy_route, client).await;
                 }
 
-                // Normal HTTP proxy - no body buffering
-                let mut response: Response<Incoming> = self
-                    .proxy
-                    .proxy(
-                        request,
-                        upstream,
-                        *preserve_host,
-                        &route.proxy_headers,
-                        &merged_response_headers,
-                        Some(peer_addr.ip()), // Pass client IP for X-Forwarded-For
-                        client_scheme,        // Pass client scheme for X-Forwarded-Proto
-                    )
-                    .await?;
-
-                // Apply expires header
+                let mut response = self.proxy.proxy(request, proxy_route).await?;
                 apply_expires(&mut response, route.expires);
-
-                // Box the body to unify types (streaming, no conversion)
                 Ok(response.map(|body| body.map_err(BoxError::from).boxed()))
             }
         }
     }
 
-    pub async fn minify_html_response<E>(
-        response: Response<BoxBody<Bytes, E>>,
-    ) -> Response<BoxBody<Bytes, E>>
-    where
-        E: std::fmt::Debug + Send + Sync + 'static,
-    {
-        let is_html = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/html"));
+    /// Forward a WebSocket handshake and, if it succeeds, tunnel the connection
+    async fn proxy_websocket(
+        &self,
+        mut request: Request<Incoming>,
+        route: ProxyRoute<'_>,
+        client: &ClientConnection,
+    ) -> Result<Response<Body>, ProxyError> {
+        trace!("WebSocket upgrade from {} to {}", client.peer, route.upstream);
+        let on_upgrade = hyper::upgrade::on(&mut request);
+        let (parts, _) = request.into_parts();
 
-        if !is_html {
-            return response;
-        }
-
-        if let Some(content_length) = response
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-        {
-            if content_length > 5 * 1024 * 1024 {
-                debug!(
-                    "HTML response too large for minification ({} bytes)",
-                    content_length
-                );
-                return response;
+        let (mut headers, mut upstream) = match self.proxy.proxy_websocket(&parts, route).await? {
+            WebSocketUpgradeResult::Upgraded { headers, upstream } => (headers, upstream),
+            WebSocketUpgradeResult::Rejected(response) => {
+                debug!("{} rejected WebSocket: {}", route.upstream, response.status());
+                return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
             }
-        }
+        };
 
-        let (mut parts, body) = response.into_parts();
-        match body.collect().await {
-            Ok(collected) => {
-                let bytes = collected.to_bytes();
-                let mut config = Cfg::new();
-                config.minify_css = true;
-                config.minify_js = true;
-
-                let minified = match std::panic::catch_unwind(|| minify(&bytes, &config)) {
-                    Ok(minified) => minified,
-                    Err(_) => {
-                        warn!("HTML minification panicked, returning original response body");
-                        bytes.to_vec()
+        // Bidirectionally copy data once the client has seen the 101 response
+        let name = route.upstream.to_string();
+        let guard = Arc::clone(&client.guard);
+        tokio::spawn(async move {
+            let _guard = guard;
+            match on_upgrade.await {
+                Ok(upgraded) => {
+                    match bidirectional_copy(TokioIo::new(upgraded), &mut *upstream).await {
+                        Ok((sent, received)) => debug!(
+                            "WebSocket tunnel to {} closed (sent: {}, received: {})",
+                            name, sent, received
+                        ),
+                        Err(e) => debug!("WebSocket tunnel to {} error: {}", name, e),
                     }
-                };
-
-                parts.headers.insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&minified.len().to_string()).unwrap(),
-                );
-
-                Response::from_parts(
-                    parts,
-                    Full::new(Bytes::from(minified))
-                        .map_err(|e| match e {})
-                        .boxed(),
-                )
+                }
+                Err(e) => warn!("WebSocket client upgrade failed: {}", e),
             }
-            Err(error) => {
-                warn!("Failed to read body for minification: {:?}", error);
-                let response = error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Failed to read body for minification",
-                );
-                response.map(|body| body.map_err(|e| match e {}).boxed())
-            }
-        }
+        });
+
+        headers
+            .entry(header::UPGRADE)
+            .or_insert(HeaderValue::from_static("websocket"));
+        let mut response = Response::new(full_body(""));
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        *response.headers_mut() = headers;
+        Ok(response)
     }
 }
 
@@ -825,96 +657,5 @@ mod tests {
         assert_eq!(stats.requests.load(Ordering::Relaxed), 0);
         stats.requests.fetch_add(1, Ordering::Relaxed);
         assert_eq!(stats.requests.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn test_minify_html_response_success() {
-        let html_content = r#"
-            <!DOCTYPE html>
-            <html>
-                <head>
-                    <title>Test</title>
-                    <style>
-                        body {
-                            background-color: white;
-                        }
-                    </style>
-                </head>
-                <body>
-                    <h1>Hello World</h1>
-                </body>
-            </html>
-        "#;
-
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CONTENT_LENGTH, html_content.len().to_string())
-            .body(
-                Full::new(Bytes::from(html_content))
-                    .map_err(|e| match e {})
-                    .boxed(),
-            )
-            .unwrap();
-
-        let minified = Server::minify_html_response(response).await;
-
-        let content_length = minified
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let body_bytes = minified.into_body().collect().await.unwrap().to_bytes();
-        let body = String::from_utf8_lossy(&body_bytes);
-
-        assert_eq!(content_length, body_bytes.len().to_string());
-        assert!(body_bytes.len() < html_content.len());
-        assert!(!body.contains("\n            <"));
-        assert!(body.contains("Hello World"));
-    }
-
-    #[tokio::test]
-    async fn test_minify_html_response_skip_non_html() {
-        let json_content = r#"{
-            "key": "value"
-        }"#;
-
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::CONTENT_LENGTH, json_content.len().to_string())
-            .body(
-                Full::new(Bytes::from(json_content))
-                    .map_err(|e| match e {})
-                    .boxed(),
-            )
-            .unwrap();
-
-        let response = Server::minify_html_response(response).await;
-        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
-
-        assert_eq!(body_bytes.len(), json_content.len());
-    }
-
-    #[tokio::test]
-    async fn test_minify_html_response_skip_too_large() {
-        let fake_large_content = "<html><body>Large</body></html>";
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html")
-            .header(header::CONTENT_LENGTH, (10 * 1024 * 1024).to_string())
-            .body(
-                Full::new(Bytes::from(fake_large_content))
-                    .map_err(|e| match e {})
-                    .boxed(),
-            )
-            .unwrap();
-
-        let response = Server::minify_html_response(response).await;
-        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
-
-        assert_eq!(body_bytes.len(), fake_large_content.len());
     }
 }

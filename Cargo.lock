@@ -3057,6 +3057,7 @@ dependencies = [
  "http-body-util",
  "humantime",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "indexmap",
  "instant-acme",

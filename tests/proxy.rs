@@ -35,7 +35,6 @@ fn preserve_host_sends_exact_target() {
 }
 
 #[test]
-#[ignore = "M-proxy: absolute-form request line"]
 fn without_preserve_host_the_target_is_still_a_path() {
     let b = Backend::ok("ok");
     let (_p, port) = start(&url(&b), "", "");
@@ -46,7 +45,6 @@ fn without_preserve_host_the_target_is_still_a_path() {
 }
 
 #[test]
-#[ignore = "M-proxy: upstream path boundary"]
 fn upstream_base_path_respects_segment_boundary() {
     let b = Backend::ok("ok");
     let (_p, port) = start(&format!("{}/api", url(&b)), ", proxy.preserve-host: ON", "");
@@ -165,7 +163,6 @@ fn small_responses_reuse_a_connection() {
 }
 
 #[test]
-#[ignore = "H12"]
 fn large_responses_reuse_a_connection() {
     let n = connections_for_20_requests(1024 * 1024);
     assert!(n <= 2, "{n} connections");
@@ -215,7 +212,6 @@ fn statuses_and_bodyless_responses_pass_through() {
 }
 
 #[test]
-#[ignore = "H8"]
 fn minifier_leaves_encoded_partial_and_head_responses_alone() {
     let html = "<html>  <body>   <p> a </p>   </body>  </html>";
     let mut wrong = Vec::new();
@@ -233,7 +229,6 @@ fn minifier_leaves_encoded_partial_and_head_responses_alone() {
 }
 
 #[test]
-#[ignore = "H16"]
 fn slow_but_steady_upload_is_not_cut_off() {
     let b = Backend::ok("ok");
     let (_p, port) = start(&url(&b), "", "");

@@ -9,43 +9,26 @@
 
 use crate::config::HeaderRules;
 use crate::middleware::{apply_request_headers, apply_response_headers};
-use crate::pool::{ConnectionPool, PoolConfig};
-use bytes::Bytes;
+use crate::{Body, BoxError, full_body};
+use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
-use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
-use hyper::client::conn::{http1, http2};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use http_body_util::BodyExt;
+use hyper::body::{Frame, Incoming, SizeHint};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use parking_lot::Mutex;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
-use tokio_rustls::TlsConnector;
-
-/// ALPN protocol identifiers
-const ALPN_H2: &[u8] = b"h2";
-const ALPN_HTTP11: &[u8] = b"http/1.1";
+use tokio::time::Instant;
+use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 
 /// Check if a request is a WebSocket upgrade request
-pub fn is_websocket_upgrade(request: &Request<Incoming>) -> bool {
-    let headers = request.headers();
-
-    // Check for Connection header containing "upgrade" (case-insensitive)
-    let has_connection_upgrade = headers
-        .get(header::CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_lowercase().contains("upgrade"))
-        .unwrap_or(false);
-
-    // Check for Upgrade header with value "websocket" (case-insensitive)
-    let has_upgrade_websocket = headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_lowercase() == "websocket")
-        .unwrap_or(false);
-
-    has_connection_upgrade && has_upgrade_websocket
+pub fn is_websocket_upgrade<B>(request: &Request<B>) -> bool {
+    is_websocket_headers(request.headers())
 }
 
 /// Check if headers indicate a WebSocket upgrade (for internal use)
@@ -83,640 +66,229 @@ impl Default for ProxyConfig {
     }
 }
 
+type UpstreamClient = Client<HttpsConnector<HttpConnector>, Body>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn build_client(http2: bool) -> UpstreamClient {
+    let mut tcp = HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    let https = HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1();
+    let connector = if http2 {
+        https.enable_http2().wrap_connector(tcp)
+    } else {
+        https.wrap_connector(tcp)
+    };
+
+    // The client only repeats a request if none of it was sent, so a POST is never doubled.
+    Client::builder(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(64)
+        .build(connector)
+}
+
+/// Request body that records when data last moved
+struct TrackedBody {
+    inner: Body,
+    last_activity: Arc<Mutex<Instant>>,
+}
+
+impl hyper::body::Body for TrackedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if polled.is_ready() {
+            *self.last_activity.lock() = Instant::now();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// How to forward a request
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyRoute<'a> {
+    pub upstream: &'a str,
+    pub preserve_host: bool,
+    /// Rules for the request to the upstream
+    pub proxy_headers: &'a HeaderRules,
+    /// Rules for the response to the client
+    pub response_headers: &'a HeaderRules,
+    pub client_ip: std::net::IpAddr,
+    pub client_scheme: &'a str,
+}
+
 /// Reverse proxy handler
 pub struct ReverseProxy {
-    pool: Arc<ConnectionPool>,
+    /// Uses HTTP/2 where the upstream offers it
+    client: UpstreamClient,
+    /// For WebSocket, which needs HTTP/1.1, and for `preserve-host`: in HTTP/2 the client's
+    /// host would contradict `:authority`
+    http1_client: UpstreamClient,
     config: ProxyConfig,
 }
 
 impl ReverseProxy {
     /// Create a new reverse proxy
     pub fn new(config: ProxyConfig) -> Arc<Self> {
-        let pool_config = PoolConfig {
-            max_connections_per_host: 256,
-            idle_timeout: Duration::from_secs(90),
-            connect_timeout: Duration::from_secs(10),
-            max_idle_per_host: 64,
-        };
-
         Arc::new(Self {
-            pool: ConnectionPool::new(pool_config),
+            client: build_client(true),
+            http1_client: build_client(false),
             config,
         })
     }
 
-    /// Proxy a request to an upstream server with streaming support
-    /// This method automatically chooses between pooled (buffered) and streaming based on Content-Length
-    pub async fn proxy(
+    /// Proxy a request to an upstream server. Bodies with a known length are streamed.
+    pub async fn proxy<B>(
         &self,
-        request: Request<Incoming>,
-        upstream_url: &str,
-        preserve_host: bool,
-        proxy_headers: &HeaderRules,
-        response_headers: &HeaderRules,
-        client_ip: Option<std::net::IpAddr>,
-        client_scheme: &str,
-    ) -> Result<Response<Incoming>, ProxyError> {
-        // Check Content-Length to decide streaming strategy
-        const STREAMING_THRESHOLD: u64 = 1024 * 1024; // 1MB
-
-        let content_length = request
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-
-        // Framing guarantees the body is no longer than Content-Length, so checking the
-        // header is enough here. Bodies without one are checked while buffering.
-        if content_length.is_some_and(|len| len > self.config.max_body_size) {
-            return Err(ProxyError::BodyTooLarge);
-        }
-
-        // Use streaming for large bodies
-        if content_length.map(|len| len >= STREAMING_THRESHOLD).unwrap_or(false) {
-            return self.proxy_streaming(
-                request,
-                upstream_url,
-                preserve_host,
-                proxy_headers,
-                response_headers,
-                client_ip,
-                client_scheme,
-            ).await;
-        }
-
-        // Use pooled connection for small bodies
-        self.proxy_buffered(
-            request,
-            upstream_url,
-            preserve_host,
-            proxy_headers,
-            response_headers,
-            client_ip,
-            client_scheme,
-        ).await
-    }
-
-    /// Proxy with streaming request body (bypasses connection pool)
-    async fn proxy_streaming(
-        &self,
-        request: Request<Incoming>,
-        upstream_url: &str,
-        preserve_host: bool,
-        proxy_headers: &HeaderRules,
-        response_headers: &HeaderRules,
-        client_ip: Option<std::net::IpAddr>,
-        client_scheme: &str,
-    ) -> Result<Response<Incoming>, ProxyError> {
-        // Parse upstream URL
-        let upstream = parse_upstream_url(upstream_url, request.uri())?;
-        let (host, port) = extract_host_port(&upstream)?;
-        
-        let headers = build_upstream_headers(
-            request.headers(),
-            request.uri(),
-            (&host, port),
-            preserve_host,
-            proxy_headers,
-            client_ip,
-            client_scheme,
-            false,
-        )?;
-
-        // Build streaming request
-        // When preserve_host is true, use origin-form (path only) to prevent backend from using URL
-        // When preserve_host is false, use absolute-form (full URL)
-        let request_uri = if preserve_host {
-            // Origin form: extract path and query from the combined upstream URL
-            let upstream_uri: Uri = upstream.parse()
-                .map_err(|e| ProxyError::InvalidUpstream(format!("Failed to parse upstream URL: {}", e)))?;
-            upstream_uri.path_and_query()
-                .map(|pq| pq.as_str().to_string())
-                .unwrap_or_else(|| "/".to_string())
-        } else {
-            // Absolute form: full upstream URL
-            upstream.clone()
-        };
-
-        let mut proxy_request = Request::builder()
-            .method(request.method().clone())
-            .uri(request_uri)
-            .version(Version::HTTP_11);
-        
-        for (name, value) in headers.iter() {
-            proxy_request = proxy_request.header(name.clone(), value.clone());
-        }
-        
-        let proxy_request = proxy_request
-            .body(request.into_body())
-            .map_err(|e| ProxyError::Request(e.to_string()))?;
-        
-        // Create direct connection (bypass pool)
-        let parsed_upstream: Uri = upstream.parse().unwrap();
-        let use_tls = parsed_upstream.scheme_str() == Some("https");
-        
-        let response = tokio::time::timeout(
-            self.config.io_timeout,
-            self.send_streaming_request(&host, port, use_tls, proxy_request),
-        )
-        .await
-        .map_err(|_| ProxyError::Timeout)?
-        .map_err(|e| ProxyError::Upstream(e.to_string()))?;
-        
-        // Apply response headers
-        let (mut parts, body) = response.into_parts();
-        remove_hop_headers(&mut parts.headers);
-        
-        let mut temp_response = Response::from_parts(parts.clone(), Full::new(Bytes::new()));
-        apply_response_headers(&mut temp_response, response_headers);
-        let (modified_parts, _) = temp_response.into_parts();
-        
-        Ok(Response::from_parts(modified_parts, body))
-    }
-
-    /// Proxy with buffered request body (uses connection pool)
-    async fn proxy_buffered(
-        &self,
-        mut request: Request<Incoming>,
-        upstream_url: &str,
-        preserve_host: bool,
-        proxy_headers: &HeaderRules,
-        response_headers: &HeaderRules,
-        client_ip: Option<std::net::IpAddr>,
-        client_scheme: &str,
-    ) -> Result<Response<Incoming>, ProxyError> {
-        // Parse upstream URL
-        let upstream = parse_upstream_url(upstream_url, request.uri())?;
-
-        // Build the proxied request
-        let (host, port) = extract_host_port(&upstream)?;
-
-        // Collect the request body for pooled connections
-        // Note: This is only used for small bodies (<1MB). Large bodies use proxy_streaming()
-        // which bypasses the pool and streams directly.
-        let body_bytes = collect_body(request.body_mut(), self.config.max_body_size).await?;
-
-        // Build new request
-        // When preserve_host is true, use origin-form (path only) to prevent backend from using URL
-        // When preserve_host is false, use absolute-form (full URL)
-        let request_uri = if preserve_host {
-            // Origin form: extract path and query from the combined upstream URL
-            let upstream_uri: Uri = upstream.parse()
-                .map_err(|e| ProxyError::InvalidUpstream(format!("Failed to parse upstream URL: {}", e)))?;
-            upstream_uri.path_and_query()
-                .map(|pq| pq.as_str().to_string())
-                .unwrap_or_else(|| "/".to_string())
-        } else {
-            // Absolute form: full upstream URL
-            upstream.clone()
-        };
-
-        let mut proxy_request = Request::builder()
-            .method(request.method().clone())
-            .uri(request_uri)
-            .version(Version::HTTP_11);
-
-        let headers = build_upstream_headers(
-            request.headers(),
-            request.uri(),
-            (&host, port),
-            preserve_host,
-            proxy_headers,
-            client_ip,
-            client_scheme,
-            false,
-        )?;
-
-        // Build final request
-        for (name, value) in headers.iter() {
-            proxy_request = proxy_request.header(name.clone(), value.clone());
-        }
-
-        let proxy_request = proxy_request
-            .body(Full::new(body_bytes))
-            .map_err(|e| ProxyError::Request(e.to_string()))?;
-
-        // Determine if we should use TLS based on the upstream scheme
-        let parsed_upstream: Uri = upstream.parse().unwrap(); // Already validated earlier
-        let use_tls = parsed_upstream.scheme_str() == Some("https");
-
-        // Send request through connection pool
-        let response = tokio::time::timeout(
-            self.config.io_timeout,
-            self.pool.send_request(&host, port, use_tls, proxy_request),
-        )
-        .await
-        .map_err(|_| ProxyError::Timeout)?
-        .map_err(|e| ProxyError::Upstream(e.to_string()))?;
-
-        // Apply response headers
-        let (mut parts, body) = response.into_parts();
-
-        // Remove hop-by-hop headers from response
-        remove_hop_headers(&mut parts.headers);
-
-        // Apply response header rules
-        let mut temp_response = Response::from_parts(parts.clone(), Full::new(Bytes::new()));
-        apply_response_headers(&mut temp_response, response_headers);
-
-        let (modified_parts, _) = temp_response.into_parts();
-
-        Ok(Response::from_parts(modified_parts, body))
-    }
-
-    /// Proxy a request with a pre-collected body (for HTTP/3 support)
-    /// This method is used when the request body has already been read
-    pub async fn proxy_with_body(
-        &self,
-        method: http::Method,
-        uri: &http::Uri,
-        headers: HeaderMap,
-        body: Bytes,
-        upstream_url: &str,
-        preserve_host: bool,
-        proxy_headers: &HeaderRules,
-        response_headers: &HeaderRules,
-        client_ip: Option<std::net::IpAddr>,
-        client_scheme: &str,
-    ) -> Result<Response<Bytes>, ProxyError> {
-        // Parse upstream URL
-        let upstream = parse_upstream_url(upstream_url, uri)?;
-        let (host, port) = extract_host_port(&upstream)?;
-
-        let headers = build_upstream_headers(
-            &headers,
-            uri,
-            (&host, port),
-            preserve_host,
-            proxy_headers,
-            client_ip,
-            client_scheme,
-            false,
-        )?;
-
-        // Build request
-        // When preserve_host is true, use origin-form (path only) to prevent backend from using URL
-        // When preserve_host is false, use absolute-form (full URL)
-        let request_uri = if preserve_host {
-            // Origin form: extract path and query from the combined upstream URL
-            let upstream_uri: Uri = upstream.parse()
-                .map_err(|e| ProxyError::InvalidUpstream(format!("Failed to parse upstream URL: {}", e)))?;
-            upstream_uri.path_and_query()
-                .map(|pq| pq.as_str().to_string())
-                .unwrap_or_else(|| "/".to_string())
-        } else {
-            // Absolute form: full upstream URL
-            upstream.clone()
-        };
-
-        let mut proxy_request = Request::builder()
-            .method(method)
-            .uri(request_uri)
-            .version(Version::HTTP_11);
-
-        for (name, value) in headers.iter() {
-            proxy_request = proxy_request.header(name.clone(), value.clone());
-        }
-
-        let proxy_request = proxy_request
-            .body(Full::new(body))
-            .map_err(|e| ProxyError::Request(e.to_string()))?;
-
-        // Determine if we should use TLS
-        let parsed_upstream: Uri = upstream.parse().unwrap();
-        let use_tls = parsed_upstream.scheme_str() == Some("https");
-
-        // Send request through connection pool
-        let response = tokio::time::timeout(
-            self.config.io_timeout,
-            self.pool.send_request(&host, port, use_tls, proxy_request),
-        )
-        .await
-        .map_err(|_| ProxyError::Timeout)?
-        .map_err(|e| ProxyError::Upstream(e.to_string()))?;
-
-        // Apply response headers and collect body
-        let (mut parts, body) = response.into_parts();
-        remove_hop_headers(&mut parts.headers);
-
-        // Apply response header rules
-        let mut temp_response = Response::from_parts(parts.clone(), Full::new(Bytes::new()));
-        apply_response_headers(&mut temp_response, response_headers);
-        let (modified_parts, _) = temp_response.into_parts();
-
-        // Collect response body
-        let body_bytes = collect_body_incoming(body, self.config.max_body_size).await?;
-
-        Ok(Response::from_parts(modified_parts, body_bytes))
-    }
-
-    /// Send a streaming request using a direct connection (no pooling)
-    /// Supports HTTP/2 for TLS connections via ALPN negotiation
-    async fn send_streaming_request(
-        &self,
-        host: &str,
-        port: u16,
-        use_tls: bool,
-        request: Request<Incoming>,
-    ) -> Result<Response<Incoming>, ProxyError> {
-        // Resolve host
-        let addr = tokio::net::lookup_host(format!("{}:{}", host, port))
-            .await
-            .map_err(|e| ProxyError::Upstream(format!("DNS resolution failed: {}", e)))?
-            .next()
-            .ok_or_else(|| ProxyError::Upstream("No addresses resolved".to_string()))?;
-
-        // Connect to upstream
-        let stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            TcpStream::connect(addr),
-        )
-        .await
-        .map_err(|_| ProxyError::Upstream("Connect timeout".to_string()))?
-        .map_err(|e| ProxyError::Upstream(format!("Connect failed: {}", e)))?;
-
-        stream.set_nodelay(true).ok();
-
-        if use_tls {
-            // TLS connection with HTTP/2 ALPN support
-            let mut root_store = RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-            let mut config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-
-            // Prefer HTTP/2 for TLS connections
-            config.alpn_protocols = vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()];
-
-            let connector = TlsConnector::from(Arc::new(config));
-            let domain = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string())
-                .map_err(|_| ProxyError::Upstream("Invalid DNS name".to_string()))?;
-
-            let tls_stream = connector
-                .connect(domain, stream)
-                .await
-                .map_err(|e| ProxyError::Upstream(format!("TLS handshake failed: {}", e)))?;
-
-            // Check which protocol was negotiated
-            let alpn = tls_stream.get_ref().1.alpn_protocol();
-
-            if alpn == Some(ALPN_H2) {
-                // HTTP/2 connection
-                let io = TokioIo::new(tls_stream);
-
-                let (mut sender, conn) = http2::handshake(TokioExecutor::new(), io)
-                    .await
-                    .map_err(|e| ProxyError::Upstream(format!("HTTP/2 handshake failed: {}", e)))?;
-
-                // Spawn connection task
-                tokio::spawn(async move {
-                    if let Err(e) = conn.await {
-                        tracing::debug!("HTTP/2 streaming connection error: {}", e);
-                    }
-                });
-
-                // Send request
-                sender
-                    .send_request(request)
-                    .await
-                    .map_err(|e| ProxyError::Upstream(format!("HTTP/2 request failed: {}", e)))
-            } else {
-                // HTTP/1.1 connection
-                let io = TokioIo::new(tls_stream);
-
-                let (mut sender, conn) = http1::handshake(io)
-                    .await
-                    .map_err(|e| ProxyError::Upstream(format!("HTTP handshake failed: {}", e)))?;
-
-                // Spawn connection task
-                tokio::spawn(async move {
-                    if let Err(e) = conn.await {
-                        tracing::debug!("Streaming connection error: {}", e);
-                    }
-                });
-
-                // Send request
-                sender
-                    .send_request(request)
-                    .await
-                    .map_err(|e| ProxyError::Upstream(format!("Request failed: {}", e)))
-            }
-        } else {
-            // Plain HTTP connection (HTTP/1.1 only, no h2c support for now)
-            let io = TokioIo::new(stream);
-
-            // HTTP/1 handshake
-            let (mut sender, conn) = http1::handshake(io)
-                .await
-                .map_err(|e| ProxyError::Upstream(format!("HTTP handshake failed: {}", e)))?;
-
-            // Spawn connection task
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    tracing::debug!("Streaming connection error: {}", e);
-                }
-            });
-
-            // Send request
-            sender
-                .send_request(request)
-                .await
-                .map_err(|e| ProxyError::Upstream(format!("Request failed: {}", e)))
-        }
-    }
-
-    /// Proxy a WebSocket upgrade request using pre-extracted request info
-    /// This variant allows the caller to keep the OnUpgrade from the original request
-    pub async fn proxy_websocket_with_info(
-        &self,
-        method: http::Method,
-        uri: &Uri,
-        request_headers: &HeaderMap,
-        upstream_url: &str,
-        preserve_host: bool,
-        proxy_headers: &HeaderRules,
-        client_ip: Option<std::net::IpAddr>,
-        client_scheme: &str,
-    ) -> Result<WebSocketUpgradeResult, ProxyError> {
-        // Parse upstream URL
-        let upstream = parse_upstream_url(upstream_url, uri)?;
-        let (host, port) = extract_host_port(&upstream)?;
-
-        let headers = build_upstream_headers(
-            request_headers,
-            uri,
-            (&host, port),
-            preserve_host,
-            proxy_headers,
-            client_ip,
-            client_scheme,
-            true,
-        )?;
-
-        // Build the upgrade request URI
-        let request_uri = if preserve_host {
-            let upstream_uri: Uri = upstream.parse()
-                .map_err(|e| ProxyError::InvalidUpstream(format!("Failed to parse upstream URL: {}", e)))?;
-            upstream_uri.path_and_query()
-                .map(|pq| pq.as_str().to_string())
-                .unwrap_or_else(|| "/".to_string())
-        } else {
-            upstream.clone()
-        };
-
-        // Determine if upstream uses TLS
-        let parsed_upstream: Uri = upstream.parse().unwrap();
-        let use_tls = parsed_upstream.scheme_str() == Some("https");
-
-        // Connect to upstream and perform WebSocket handshake
-        let result = tokio::time::timeout(
-            self.config.io_timeout,
-            self.connect_websocket_upstream(&host, port, use_tls, method, &request_uri, headers),
-        )
-        .await
-        .map_err(|_| ProxyError::Timeout)?
-        .map_err(|e| ProxyError::Upstream(e.to_string()))?;
-
-        Ok(result)
-    }
-
-    /// Connect to upstream for WebSocket and return the upgrade result
-    async fn connect_websocket_upstream(
-        &self,
-        host: &str,
-        port: u16,
-        use_tls: bool,
-        method: http::Method,
-        uri: &str,
-        headers: HeaderMap,
-    ) -> Result<WebSocketUpgradeResult, String> {
-        // Resolve host
-        let addr = tokio::net::lookup_host(format!("{}:{}", host, port))
-            .await
-            .map_err(|e| format!("DNS resolution failed: {}", e))?
-            .next()
-            .ok_or_else(|| "No addresses resolved".to_string())?;
-
-        // Connect to upstream
-        let stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            TcpStream::connect(addr),
-        )
-        .await
-        .map_err(|_| "Connect timeout".to_string())?
-        .map_err(|e| format!("Connect failed: {}", e))?;
-
-        stream.set_nodelay(true).ok();
-
-        if use_tls {
-            // TLS connection - WebSocket over TLS (wss://)
-            let mut root_store = RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-            let mut config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-
-            // HTTP/1.1 only for WebSocket (HTTP/2 doesn't support Upgrade mechanism)
-            config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
-
-            let connector = TlsConnector::from(Arc::new(config));
-            let domain = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string())
-                .map_err(|_| "Invalid DNS name".to_string())?;
-
-            let tls_stream = connector
-                .connect(domain, stream)
-                .await
-                .map_err(|e| format!("TLS handshake failed: {}", e))?;
-
-            self.perform_websocket_handshake(tls_stream, method, uri, headers).await
-        } else {
-            // Plain HTTP connection
-            self.perform_websocket_handshake(stream, method, uri, headers).await
-        }
-    }
-
-    /// Perform the WebSocket handshake and return the result
-    async fn perform_websocket_handshake<S>(
-        &self,
-        stream: S,
-        method: http::Method,
-        uri: &str,
-        headers: HeaderMap,
-    ) -> Result<WebSocketUpgradeResult, String>
+        request: Request<B>,
+        route: ProxyRoute<'_>,
+    ) -> Result<Response<Incoming>, ProxyError>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        B: hyper::body::Body<Data = Bytes> + Send + Sync + Unpin + 'static,
+        B::Error: Into<BoxError>,
     {
-        let io = TokioIo::new(stream);
+        let (parts, body) = request.into_parts();
+        let limit = self.config.max_body_size;
 
-        // Use HTTP/1.1 with upgrade support
-        let (mut sender, conn) = http1::Builder::new()
-            .handshake(io)
-            .await
-            .map_err(|e| format!("HTTP handshake failed: {}", e))?;
+        // Framing guarantees that the body has the announced length. Bodies without one are
+        // read first: the limit can then be checked before the upstream is involved, and
+        // upstreams that need Content-Length get it.
+        let body = match body.size_hint().exact() {
+            Some(len) if len > limit => return Err(ProxyError::BodyTooLarge),
+            Some(_) => body.map_err(Into::into).boxed(),
+            None => full_body(collect_body(body, limit, self.config.io_timeout).await?),
+        };
 
-        // CRITICAL: Spawn the connection task BEFORE sending the request
-        // The connection task must be running to process the HTTP protocol
-        tokio::spawn(async move {
-            if let Err(e) = conn.with_upgrades().await {
-                tracing::debug!("WebSocket upstream connection error: {}", e);
-            }
-        });
-
-        // Build the upgrade request
-        let mut request_builder = Request::builder()
-            .method(method)
-            .uri(uri)
-            .version(Version::HTTP_11);
-
-        for (name, value) in headers.iter() {
-            request_builder = request_builder.header(name.clone(), value.clone());
+        let request = self.upstream_request(&parts, body, route, false)?;
+        let client = if route.preserve_host {
+            &self.http1_client
+        } else {
+            &self.client
+        };
+        let mut response = self.send(client, request).await?;
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(ProxyError::Upstream("unexpected protocol switch".to_string()));
         }
 
-        let proxy_request = request_builder
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| format!("Failed to build request: {}", e))?;
+        *response.version_mut() = Version::HTTP_11;
+        remove_hop_headers(response.headers_mut());
+        apply_response_headers(&mut response, route.response_headers);
+        Ok(response)
+    }
 
-        // Debug: Log the actual request being sent
-        tracing::debug!(
-            "Sending WebSocket upgrade to upstream - Cookie in request: {}",
-            proxy_request.headers().contains_key("cookie")
-        );
+    /// Forward a WebSocket handshake
+    pub async fn proxy_websocket(
+        &self,
+        request: &http::request::Parts,
+        route: ProxyRoute<'_>,
+    ) -> Result<WebSocketUpgradeResult, ProxyError> {
+        let request = self.upstream_request(request, full_body(Bytes::new()), route, true)?;
+        let mut response = self.send(&self.http1_client, request).await?;
 
-        // Send the upgrade request
-        let response = sender
-            .send_request(proxy_request)
-            .await
-            .map_err(|e| format!("Failed to send request: {}", e))?;
-
-        // Check if upstream accepted the upgrade
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let mut headers = response.headers().clone();
             remove_hop_headers_for_websocket(&mut headers);
-
-            // Get the upgraded connection from hyper
             let upgraded = hyper::upgrade::on(response)
                 .await
-                .map_err(|e| format!("Failed to upgrade connection: {}", e))?;
-
+                .map_err(|e| ProxyError::Upstream(format!("upgrade failed: {}", e)))?;
             Ok(WebSocketUpgradeResult::Upgraded {
                 headers,
                 upstream: Box::new(TokioIo::new(upgraded)),
             })
         } else {
-            // Upstream rejected the upgrade - return the response
-            let (mut parts, body) = response.into_parts();
-            remove_hop_headers(&mut parts.headers);
-            let body_bytes = collect_body_incoming(body, self.config.max_body_size)
-                .await
-                .map_err(|e| format!("Failed to collect response body: {}", e))?;
+            remove_hop_headers(response.headers_mut());
+            apply_response_headers(&mut response, route.response_headers);
+            Ok(WebSocketUpgradeResult::Rejected(response))
+        }
+    }
 
-            Ok(WebSocketUpgradeResult::Rejected {
-                status: parts.status,
-                headers: parts.headers,
-                body: body_bytes,
+    fn upstream_request(
+        &self,
+        client_request: &http::request::Parts,
+        body: Body,
+        route: ProxyRoute<'_>,
+        websocket: bool,
+    ) -> Result<Request<Body>, ProxyError> {
+        let uri: Uri = parse_upstream_url(route.upstream, &client_request.uri)?
+            .parse()
+            .map_err(|e| ProxyError::InvalidUpstream(format!("{}", e)))?;
+        let headers = build_upstream_headers(
+            &client_request.headers,
+            &client_request.uri,
+            &uri,
+            route,
+            websocket,
+        )?;
+
+        // The client sends only the path of the URI in the request line.
+        let mut request = Request::new(body);
+        *request.method_mut() = client_request.method.clone();
+        *request.uri_mut() = uri;
+        *request.headers_mut() = headers;
+        Ok(request)
+    }
+
+    /// Send a request and wait for the response headers. Times out when the upload makes no
+    /// progress, or when no response follows it, for `io_timeout`.
+    async fn send(
+        &self,
+        client: &UpstreamClient,
+        request: Request<Body>,
+    ) -> Result<Response<Incoming>, ProxyError> {
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let request = request.map(|inner| {
+            BodyExt::boxed(TrackedBody {
+                inner,
+                last_activity: Arc::clone(&last_activity),
             })
+        });
+
+        let response = client.request(request);
+        tokio::pin!(response);
+        loop {
+            let deadline = *last_activity.lock() + self.config.io_timeout;
+            tokio::select! {
+                result = &mut response => {
+                    return result.map_err(|e| {
+                        // {:#} includes the causes
+                        ProxyError::Upstream(format!("{:#}", anyhow::Error::from(e)))
+                    });
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    if *last_activity.lock() + self.config.io_timeout <= Instant::now() {
+                        return Err(ProxyError::Timeout);
+                    }
+                }
+            }
         }
     }
 }
@@ -730,11 +302,7 @@ pub enum WebSocketUpgradeResult {
         upstream: Box<dyn UpgradedConnection>,
     },
     /// Upstream rejected the upgrade - contains the response
-    Rejected {
-        status: StatusCode,
-        headers: HeaderMap,
-        body: Bytes,
-    },
+    Rejected(Response<Incoming>),
 }
 
 /// Trait for upgraded connections that can be used for bidirectional copying
@@ -750,26 +318,32 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    /// Time for the other side to finish once one side has closed
+    const CLOSE_GRACE: Duration = Duration::from_secs(10);
+
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut server_read, mut server_write) = tokio::io::split(server);
 
-    let client_to_server = tokio::io::copy(&mut client_read, &mut server_write);
-    let server_to_client = tokio::io::copy(&mut server_read, &mut client_write);
+    let client_to_server = async {
+        let copied = tokio::io::copy(&mut client_read, &mut server_write).await?;
+        server_write.shutdown().await?;
+        std::io::Result::Ok(copied)
+    };
+    let server_to_client = async {
+        let copied = tokio::io::copy(&mut server_read, &mut client_write).await?;
+        client_write.shutdown().await?;
+        std::io::Result::Ok(copied)
+    };
+    tokio::pin!(client_to_server, server_to_client);
 
-    // Run both directions concurrently
-    // When one direction closes, we should close the other
     tokio::select! {
-        result = client_to_server => {
-            let bytes_sent = result?;
-            // Client closed - shutdown server write
-            let _ = server_write.shutdown().await;
-            Ok((bytes_sent, 0))
+        sent = &mut client_to_server => {
+            let received = tokio::time::timeout(CLOSE_GRACE, server_to_client).await;
+            Ok((sent?, received.unwrap_or(Ok(0))?))
         }
-        result = server_to_client => {
-            let bytes_received = result?;
-            // Server closed - shutdown client write
-            let _ = client_write.shutdown().await;
-            Ok((0, bytes_received))
+        received = &mut server_to_client => {
+            let sent = tokio::time::timeout(CLOSE_GRACE, client_to_server).await;
+            Ok((sent.unwrap_or(Ok(0))?, received?))
         }
     }
 }
@@ -801,15 +375,17 @@ fn parse_upstream_url(upstream: &str, request_uri: &Uri) -> Result<String, Proxy
     // Combine paths intelligently
     // If upstream ends with specific path (not just /), use that path
     // Otherwise, append the request path
-    let final_path = if upstream_path == "/" || upstream_path.is_empty() {
-        request_path.to_string()
-    } else if request_path.starts_with(upstream_path) {
-        // Request path already includes upstream path prefix
+    let base = upstream_path.trim_end_matches('/');
+    let final_path = if request_path
+        .strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    {
+        // Upstream has no path, or the request path already includes it
         request_path.to_string()
     } else {
         // Check if the upstream path should replace or be appended
         // For paths like /api -> http://api:3000, we want to preserve /api/endpoint
-        format!("{}{}", upstream_path.trim_end_matches('/'), request_path)
+        format!("{}{}", base, request_path)
     };
 
     // Include query string
@@ -821,70 +397,29 @@ fn parse_upstream_url(upstream: &str, request_uri: &Uri) -> Result<String, Proxy
     Ok(format!("{}://{}{}{}", scheme, authority, final_path, query))
 }
 
-/// Extract host and port from URI
-fn extract_host_port(uri: &str) -> Result<(String, u16), ProxyError> {
-    let parsed: Uri = uri
-        .parse()
-        .map_err(|_| ProxyError::InvalidUpstream("Cannot parse URI".to_string()))?;
-
-    let host = parsed
-        .host()
-        .ok_or_else(|| ProxyError::InvalidUpstream("Missing host".to_string()))?
-        .to_string();
-
-    let port = parsed.port_u16().unwrap_or_else(|| {
-        if parsed.scheme_str() == Some("https") {
-            443
-        } else {
-            80
-        }
-    });
-
-    Ok((host, port))
-}
-
-/// Collect body into bytes with size limit (enforced during streaming)
-async fn collect_body(body: &mut Incoming, max_size: u64) -> Result<Bytes, ProxyError> {
-    use bytes::BytesMut;
-
+/// Collect a body of unknown length, up to `max_size`
+async fn collect_body<B>(mut body: B, max_size: u64, idle: Duration) -> Result<Bytes, ProxyError>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
     let mut buf = BytesMut::new();
-
-    // Stream body frames and check size as we go
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| ProxyError::Body(e.to_string()))?;
-
+    loop {
+        let frame = tokio::time::timeout(idle, body.frame())
+            .await
+            .map_err(|_| ProxyError::ClientTimeout)?;
+        let Some(frame) = frame else {
+            return Ok(buf.freeze());
+        };
+        let frame = frame.map_err(|e| ProxyError::Body(e.into().to_string()))?;
         if let Some(data) = frame.data_ref() {
             // Check size BEFORE adding to buffer
-            let new_size = buf.len() + data.len();
-            if new_size as u64 > max_size {
+            if (buf.len() + data.len()) as u64 > max_size {
                 return Err(ProxyError::BodyTooLarge);
             }
             buf.extend_from_slice(data);
         }
     }
-
-    Ok(buf.freeze())
-}
-
-/// Collect body from Incoming into Bytes with size limit
-async fn collect_body_incoming(mut body: Incoming, max_size: u64) -> Result<Bytes, ProxyError> {
-    use bytes::BytesMut;
-
-    let mut buf = BytesMut::new();
-
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| ProxyError::Body(e.to_string()))?;
-
-        if let Some(data) = frame.data_ref() {
-            let new_size = buf.len() + data.len();
-            if new_size as u64 > max_size {
-                return Err(ProxyError::BodyTooLarge);
-            }
-            buf.extend_from_slice(data);
-        }
-    }
-
-    Ok(buf.freeze())
 }
 
 /// Validate Host header to prevent injection attacks
@@ -935,8 +470,8 @@ fn validate_host_header(host: &str) -> Result<(), ProxyError> {
         }
     } else {
         // Basic format validation: should be hostname[:port]
-        // Allow only alphanumeric, dots, and hyphens for hostname, colon for port
-        if !host.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == ':') {
+        // Underscores are not valid in DNS host names, but are common in internal ones
+        if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
             return Err(ProxyError::Request("Invalid Host header: invalid characters".to_string()));
         }
     }
@@ -948,15 +483,11 @@ fn validate_host_header(host: &str) -> Result<(), ProxyError> {
 ///
 /// SECURITY: everything the client controls, including the `Connection` list, is dealt
 /// with before trusted headers are added, so a client cannot remove or replace them.
-#[allow(clippy::too_many_arguments)]
 fn build_upstream_headers(
     client_headers: &HeaderMap,
-    uri: &Uri,
-    (host, port): (&str, u16),
-    preserve_host: bool,
-    rules: &HeaderRules,
-    client_ip: Option<std::net::IpAddr>,
-    client_scheme: &str,
+    client_uri: &Uri,
+    upstream: &Uri,
+    route: ProxyRoute<'_>,
     websocket: bool,
 ) -> Result<HeaderMap, ProxyError> {
     let mut headers = client_headers.clone();
@@ -966,7 +497,7 @@ fn build_upstream_headers(
     if let Some(host_header) = host_header {
         validate_host_header(host_header)?;
     }
-    let original_host = uri
+    let original_host = client_uri
         .authority()
         .map(|a| a.as_str())
         .or(host_header)
@@ -979,23 +510,28 @@ fn build_upstream_headers(
         remove_hop_headers(&mut headers);
     }
 
-    let upstream_host = if preserve_host {
+    // pyx has already answered "Expect: 100-continue"
+    headers.remove(header::EXPECT);
+
+    let upstream_host = if route.preserve_host {
         original_host.clone()
-    } else if port == 80 || port == 443 {
-        Some(host.to_string())
     } else {
-        Some(format!("{}:{}", host, port))
+        let default_port = if upstream.scheme_str() == Some("https") { 443 } else { 80 };
+        upstream.host().map(|host| match upstream.port_u16() {
+            Some(port) if port != default_port => format!("{}:{}", host, port),
+            _ => host.to_string(),
+        })
     };
     if let Some(value) = upstream_host.and_then(|h| HeaderValue::from_str(&h).ok()) {
         headers.insert(header::HOST, value);
     }
 
-    add_forwarded_headers(&mut headers, client_scheme, original_host.as_deref());
-    if let Some(value) = client_ip.and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
+    add_forwarded_headers(&mut headers, route.client_scheme, original_host.as_deref());
+    if let Ok(value) = HeaderValue::from_str(&route.client_ip.to_string()) {
         headers.insert(HeaderName::from_static("x-forwarded-for"), value);
     }
 
-    apply_request_headers(&mut headers, rules);
+    apply_request_headers(&mut headers, route.proxy_headers);
 
     // Message framing belongs to pyx, not to header rules.
     headers.remove(header::TRANSFER_ENCODING);
@@ -1132,8 +668,11 @@ pub enum ProxyError {
     #[error("request body too large")]
     BodyTooLarge,
 
-    #[error("request timeout")]
+    #[error("upstream timeout")]
     Timeout,
+
+    #[error("client stopped sending the request body")]
+    ClientTimeout,
 }
 
 impl ProxyError {
@@ -1144,6 +683,7 @@ impl ProxyError {
             Self::Request(_) | Self::Body(_) => StatusCode::BAD_REQUEST,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::ClientTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::InvalidUpstream(_) | Self::Upstream(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -1254,84 +794,6 @@ mod tests {
         let uri: Uri = "/search?q=%E4%B8%AD%E6%96%87".parse().unwrap();
         let result = parse_upstream_url("http://backend:3000", &uri).unwrap();
         assert!(result.contains("q=%E4%B8%AD%E6%96%87"));
-    }
-
-    // =====================================================================
-    // extract_host_port tests
-    // =====================================================================
-
-    #[test]
-    fn test_extract_host_port_explicit() {
-        let (host, port) = extract_host_port("http://example.com:8080/path").unwrap();
-        assert_eq!(host, "example.com");
-        assert_eq!(port, 8080);
-    }
-
-    #[test]
-    fn test_extract_host_port_http_default() {
-        let (host, port) = extract_host_port("http://example.com/path").unwrap();
-        assert_eq!(host, "example.com");
-        assert_eq!(port, 80);
-    }
-
-    #[test]
-    fn test_extract_host_port_https_default() {
-        let (host, port) = extract_host_port("https://example.com/path").unwrap();
-        assert_eq!(host, "example.com");
-        assert_eq!(port, 443);
-    }
-
-    #[test]
-    fn test_extract_host_port_custom_ports() {
-        let test_cases = vec![
-            ("http://localhost:3000", "localhost", 3000),
-            ("http://api:8080", "api", 8080),
-            ("http://192.168.1.1:9000", "192.168.1.1", 9000),
-            ("https://secure:8443", "secure", 8443),
-        ];
-
-        for (uri, expected_host, expected_port) in test_cases {
-            let (host, port) = extract_host_port(uri).unwrap();
-            assert_eq!(host, expected_host);
-            assert_eq!(port, expected_port);
-        }
-    }
-
-    #[test]
-    fn test_extract_host_port_with_path() {
-        let (host, port) = extract_host_port("http://backend:3000/api/v1/users").unwrap();
-        assert_eq!(host, "backend");
-        assert_eq!(port, 3000);
-    }
-
-    #[test]
-    fn test_extract_host_port_with_query() {
-        let (host, port) = extract_host_port("http://backend:3000/search?q=test").unwrap();
-        assert_eq!(host, "backend");
-        assert_eq!(port, 3000);
-    }
-
-    #[test]
-    fn test_extract_host_port_docker_style() {
-        // Docker-compose style hostnames
-        let test_cases = vec![
-            ("http://varnish:80", "varnish", 80),
-            ("http://log-elasticsearch:9200", "log-elasticsearch", 9200),
-            ("http://api-service:3000", "api-service", 3000),
-        ];
-
-        for (uri, expected_host, expected_port) in test_cases {
-            let (host, port) = extract_host_port(uri).unwrap();
-            assert_eq!(host, expected_host);
-            assert_eq!(port, expected_port);
-        }
-    }
-
-    #[test]
-    fn test_extract_host_port_invalid() {
-        // Missing host
-        let result = extract_host_port("http:///path");
-        assert!(result.is_err());
     }
 
     // =====================================================================
@@ -1474,7 +936,7 @@ mod tests {
             (ProxyError::Upstream("test".to_string()), "upstream error: test"),
             (ProxyError::Body("test".to_string()), "body error: test"),
             (ProxyError::BodyTooLarge, "request body too large"),
-            (ProxyError::Timeout, "request timeout"),
+            (ProxyError::Timeout, "upstream timeout"),
         ];
 
         for (error, expected) in errors {

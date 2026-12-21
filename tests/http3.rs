@@ -10,14 +10,20 @@ struct Site {
     certs: [Vec<u8>; 2],
     backend: Backend,
     _dir: tempfile::TempDir,
+    _files: Tree,
     _pyx: Pyx,
 }
 
 fn site() -> Site {
+    site_with(Backend::ok("from backend"))
+}
+
+fn site_with(backend: Backend) -> Site {
     let dir = tempfile::tempdir().unwrap();
     let (ca, ka, da) = cert(dir.path(), "a", &["a.test"]);
     let (cb, kb, db) = cert(dir.path(), "b", &["b.test"]);
-    let (port, backend) = (free_port(), Backend::ok("from backend"));
+    let port = free_port();
+    let files = Tree::new(&[("f.txt", "0123456789")]);
     let pyx = Pyx::start(
         &format!(
             r#"
@@ -29,6 +35,7 @@ hosts:
     paths:
       "/": {{status: ON}}
       "/private": {{status: ON, basic-auth: {{users: {{alice: secret}}}}}}
+      "/files": {{file.dir: "{}", file.dirlisting: ON}}
       "/up":
         proxy.reverse.url: "http://127.0.0.1:{}"
         proxy.header.set: "X-Trusted: yes"
@@ -37,16 +44,21 @@ hosts:
     listen: {{host: 127.0.0.1, port: {port}, ssl: {{certificate-file: "{}", key-file: "{}"}}}}
     paths: {{"/": {{redirect: "https://b.example/"}}}}
 "#,
-            ca.display(), ka.display(), backend.port, cb.display(), kb.display()
+            ca.display(), ka.display(), files.path().display(), backend.port, cb.display(), kb.display()
         ),
         &[port],
     );
-    Site { port, certs: [da, db], backend, _dir: dir, _pyx: pyx }
+    Site { port, certs: [da, db], backend, _dir: dir, _files: files, _pyx: pyx }
 }
 
 impl Site {
     /// Send one request, trusting only the certificate of `name`.
     async fn send(&self, name: &str, method: &str, path: &str, body: &[u8]) -> Reply {
+        self.try_send(name, method, path, body).await.expect("incomplete response")
+    }
+
+    /// None if the response body was cut short.
+    async fn try_send(&self, name: &str, method: &str, path: &str, body: &[u8]) -> Option<Reply> {
         let der = &self.certs[usize::from(name == "b.test")];
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(der.clone())).unwrap();
@@ -75,12 +87,12 @@ impl Site {
             let _ = stream.send_data(Bytes::copy_from_slice(body)).await;
         }
         let _ = stream.finish().await;
-        let response = stream.recv_response().await.unwrap();
+        let response = stream.recv_response().await.ok()?;
         let mut out = Vec::new();
-        while let Some(mut data) = stream.recv_data().await.unwrap() {
+        while let Some(mut data) = stream.recv_data().await.ok()? {
             out.extend_from_slice(&data.copy_to_bytes(data.remaining()));
         }
-        Reply {
+        Some(Reply {
             status: response.status().as_u16(),
             headers: response
                 .headers()
@@ -88,7 +100,7 @@ impl Site {
                 .map(|(n, v)| (n.to_string(), v.to_str().unwrap().to_string()))
                 .collect(),
             body: out,
-        }
+        })
     }
 }
 
@@ -133,4 +145,39 @@ async fn auth_holds_for_every_spelling() {
         assert_eq!(s.send("a.test", "GET", path, b"").await.status, 401, "{path}");
     }
     assert_eq!(s.send("a.test", "GET", "/x/..%2fprivate", b"").await.status, 400);
+}
+
+#[tokio::test]
+async fn large_responses_are_streamed_whole() {
+    // Far over limit-request-body, which is about requests only.
+    let s = site_with(Backend::ok(&"r".repeat(5_000_000)));
+    let reply = s.send("a.test", "GET", "/up", b"").await;
+    assert_eq!((reply.status, reply.body.len()), (200, 5_000_000));
+}
+
+#[tokio::test]
+async fn truncated_responses_are_not_presented_as_complete() {
+    let cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    let s = site_with(Backend::new(Script::RespondClose(cut.to_vec())));
+    assert!(s.try_send("a.test", "GET", "/up", b"").await.is_none());
+}
+
+#[tokio::test]
+async fn static_files_match_http1() {
+    let s = site();
+    for (method, path, status, body) in [
+        ("GET", "/files/f.txt", 200, "0123456789"),
+        ("HEAD", "/files/f.txt", 200, ""),
+        ("GET", "/files/missing", 404, "file not found"),
+        ("POST", "/files/f.txt", 405, ""),
+    ] {
+        let reply = s.send("a.test", method, path, b"").await;
+        assert_eq!(reply.status, status, "{method} {path}");
+        if method != "POST" {
+            assert_eq!(reply.text(), body, "{method} {path}");
+        }
+    }
+    let head = s.send("a.test", "HEAD", "/files/f.txt", b"").await;
+    assert_eq!(head.header("content-length"), Some("10"));
+    assert!(s.send("a.test", "GET", "/files/", b"").await.text().contains("f.txt"));
 }

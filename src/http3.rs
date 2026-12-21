@@ -3,21 +3,23 @@
 //! This module provides HTTP/3 support via QUIC transport, enabling
 //! low-latency connections with built-in multiplexing and encryption.
 
-use crate::config::{HeaderRules, Http3Config, ResolvedConfig, RouteAction};
+use crate::config::{Http3Config, ResolvedConfig, RouteAction};
 use crate::limits::ConnectionLimits;
 use crate::middleware::{
     apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
     is_basic_auth_authorized, redirect_response, status_response,
 };
-use crate::proxy::{ProxyError, ReverseProxy};
+use crate::minify::minify_html_response;
+use crate::proxy::{ProxyError, ProxyRoute, ReverseProxy};
 use crate::routing::{MatchResult, Router};
-use crate::server::static_files::{StaticFileConfig, serve_static_h3};
+use crate::server::static_files::{StaticFileConfig, serve_static};
 use crate::tls::TlsManager;
+use crate::{Body, BoxError, full_body};
 
 use bytes::{Buf, BufMut, Bytes};
 use h3::server::RequestStream;
 use http::{Request, Response, StatusCode};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Full};
 use quinn::crypto::rustls::QuicServerConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -212,15 +214,10 @@ impl Http3Server {
                     tokio::spawn(async move {
                         match resolver.resolve_request().await {
                             Ok((request, stream)) => {
-                                let handled = tokio::time::timeout(
-                                    REQUEST_TIMEOUT,
-                                    handle_request(
-                                        request, stream, listener, peer_addr, router, proxy,
-                                        config,
-                                    ),
+                                let handled = handle_request(
+                                    request, stream, listener, peer_addr, router, proxy, config,
                                 )
-                                .await
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("request timeout")));
+                                .await;
                                 if let Err(e) = handled {
                                     debug!("HTTP/3 request error: {}", e);
                                     stats.errors.fetch_add(1, Ordering::Relaxed);
@@ -335,31 +332,54 @@ where
 
     // Read request body from stream (needed for proxy)
     let limit = config.limit_request_body;
-    let Some(request_body) = read_request_body(&mut stream, limit).await? else {
-        return send_error(stream, StatusCode::PAYLOAD_TOO_LARGE).await;
+    let received = tokio::time::timeout(REQUEST_TIMEOUT, read_request_body(&mut stream, limit));
+    let request_body = match received.await {
+        Ok(body) => match body? {
+            Some(body) => body,
+            None => return send_error(stream, StatusCode::PAYLOAD_TOO_LARGE).await,
+        },
+        Err(_) => return send_error(stream, StatusCode::REQUEST_TIMEOUT).await,
     };
 
     // Execute the action
-    let response =
+    let mut response =
         match execute_action(&request, request_body, &result, &proxy, &config, peer_addr).await {
             Ok(r) => r,
             Err(e) => {
                 warn!("HTTP/3 request error: {}", e);
                 // Details stay in the log; they can name internal hosts.
-                let status = e
-                    .downcast_ref::<ProxyError>()
-                    .map_or(StatusCode::BAD_GATEWAY, ProxyError::status_code);
-                return send_error(stream, status).await;
+                return send_error(stream, e.status_code()).await;
             }
         };
+    if result.minify.as_ref().is_some_and(|m| m.html) {
+        response = minify_html_response(request.method(), response).await;
+    }
 
     // Send response
-    let (parts, body) = response.into_parts();
-    let response = Response::from_parts(parts, ());
-    stream.send_response(response).await?;
+    let (parts, mut body) = response.into_parts();
+    stream
+        .send_response(Response::from_parts(parts, ()))
+        .await?;
 
-    if !body.is_empty() {
-        stream.send_data(body).await?;
+    if request.method() != http::Method::HEAD {
+        while let Some(frame) = body.frame().await {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(e) => {
+                    // Without a reset, the client would take the partial body as complete.
+                    stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                    anyhow::bail!("response body error: {}", e);
+                }
+            };
+            match frame.into_data() {
+                Ok(data) => stream.send_data(data).await?,
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        stream.send_trailers(trailers).await?;
+                    }
+                }
+            }
+        }
     }
 
     stream.finish().await?;
@@ -406,7 +426,7 @@ async fn execute_action(
     proxy: &ReverseProxy,
     config: &ResolvedConfig,
     peer_addr: SocketAddr,
-) -> Result<Response<Bytes>, anyhow::Error> {
+) -> Result<Response<Body>, ProxyError> {
     let global_headers = default_security_headers().merge_with(&config.global_headers);
 
     match &route.action {
@@ -416,10 +436,7 @@ async fn execute_action(
             apply_response_headers(&mut response, &merged_headers);
             apply_expires(&mut response, route.expires);
 
-            // Convert to Bytes body
-            let (parts, body) = response.into_parts();
-            let body_bytes = body.collect().await?.to_bytes();
-            Ok(Response::from_parts(parts, body_bytes))
+            Ok(response.map(|body| body.map_err(|e| match e {}).boxed()))
         }
 
         RouteAction::Status => {
@@ -428,9 +445,7 @@ async fn execute_action(
             apply_response_headers(&mut response, &merged_headers);
             apply_expires(&mut response, route.expires);
 
-            let (parts, body) = response.into_parts();
-            let body_bytes = body.collect().await?.to_bytes();
-            Ok(Response::from_parts(parts, body_bytes))
+            Ok(response.map(|body| body.map_err(|e| match e {}).boxed()))
         }
 
         RouteAction::StaticFiles {
@@ -447,7 +462,7 @@ async fn execute_action(
                 prefix: route.matched_path.clone(),
             };
 
-            match serve_static_h3(request, &static_config).await {
+            match serve_static(request, &static_config).await {
                 Ok(mut response) => {
                     let merged_headers = global_headers.merge_with(&route.headers);
                     apply_response_headers(&mut response, &merged_headers);
@@ -458,7 +473,7 @@ async fn execute_action(
                     let status = e.status_code();
                     Ok(Response::builder()
                         .status(status)
-                        .body(Bytes::from(e.to_string()))
+                        .body(full_body(e.to_string()))
                         .unwrap())
                 }
             }
@@ -468,37 +483,22 @@ async fn execute_action(
             upstream,
             preserve_host,
         } => {
-            let response_headers = HeaderRules::default();
+            let response_headers = global_headers.merge_with(&route.headers);
+            let proxy_route = ProxyRoute {
+                upstream,
+                preserve_host: *preserve_host,
+                proxy_headers: &route.proxy_headers,
+                response_headers: &response_headers,
+                client_ip: peer_addr.ip(),
+                // HTTP/3 is always encrypted
+                client_scheme: "https",
+            };
+            let (parts, ()) = request.clone().into_parts();
+            let request = Request::from_parts(parts, Full::new(request_body));
 
-            // Forward the request to the upstream
-            // HTTP/3 is always over QUIC/TLS, so client_scheme is always "https"
-            let response = proxy
-                .proxy_with_body(
-                    request.method().clone(),
-                    request.uri(),
-                    request.headers().clone(),
-                    request_body,
-                    upstream,
-                    *preserve_host,
-                    &route.proxy_headers,
-                    &response_headers,
-                    Some(peer_addr.ip()),
-                    "https",
-                )
-                .await?;
-
-            // Apply response headers
-            let (parts, body) = response.into_parts();
-            let merged_response_headers = global_headers.merge_with(&route.headers);
-
-            // Create temp response to apply headers
-            let mut temp_response = Response::from_parts(parts.clone(), Bytes::new());
-            apply_response_headers(&mut temp_response, &merged_response_headers);
-            apply_expires(&mut temp_response, route.expires);
-
-            let (modified_parts, _) = temp_response.into_parts();
-
-            Ok(Response::from_parts(modified_parts, body))
+            let mut response = proxy.proxy(request, proxy_route).await?;
+            apply_expires(&mut response, route.expires);
+            Ok(response.map(|body| body.map_err(BoxError::from).boxed()))
         }
     }
 }
@@ -506,7 +506,7 @@ async fn execute_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Http2Config, Http3Config};
+    use crate::config::{HeaderRules, Http2Config, Http3Config};
     use std::collections::HashMap;
 
     // =========================================================================

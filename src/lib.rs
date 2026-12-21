@@ -6,9 +6,9 @@ pub mod acme;
 pub mod config;
 pub mod http3;
 pub mod limits;
+pub mod minify;
 pub mod menu;
 pub mod middleware;
-pub mod pool;
 pub mod proxy;
 pub mod request_path;
 pub mod routing;
@@ -16,6 +16,18 @@ pub mod server;
 pub mod systemd;
 pub mod tcp_proxy;
 pub mod tls;
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// Body of every request sent upstream and every response sent to a client
+pub type Body = http_body_util::combinators::BoxBody<bytes::Bytes, BoxError>;
+
+/// Body held in memory
+pub fn full_body(bytes: impl Into<bytes::Bytes>) -> Body {
+    use http_body_util::BodyExt;
+    http_body_util::Full::new(bytes.into())
+        .map_err(|e| match e {})
+        .boxed()
+}
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -374,6 +386,7 @@ fn run_quick_static_server(
                 let service = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let config = std::sync::Arc::clone(&config);
                     async move {
+                        let method = req.method().clone();
                         let response = match serve_static(&req, &config).await {
                             Ok(resp) => resp,
                             Err(e) => {
@@ -397,7 +410,7 @@ fn run_quick_static_server(
                         };
                         
                         let response = if minify_html {
-                            server::Server::minify_html_response(response).await
+                            minify::minify_html_response(&method, response).await
                         } else {
                             response
                         };
