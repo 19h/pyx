@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,18 +19,39 @@ pub fn bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_pyx")))
 }
 
+/// Held while probing ports and while spawning. A child inherits open sockets between fork
+/// and exec, so a probe on another thread could otherwise stay open and look like pyx.
+static SPAWN: Mutex<()> = Mutex::new(());
+
 /// Pick a free port below the ephemeral range, so outgoing connections cannot take it.
+///
+/// Test binaries run in parallel, so each one claims whole blocks of ports by keeping the
+/// first port of the block bound until it exits.
 pub fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = (std::process::id() % 200) as u16 * 100;
-    for _ in 0..20_000 {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = 10_000 + (base.wrapping_add(n) % 20_000);
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
-            return port;
+    const BLOCK: u16 = 100;
+    static CLAIMED: Mutex<Option<(TcpListener, u16)>> = Mutex::new(None);
+    static GUARDS: Mutex<Vec<TcpListener>> = Mutex::new(Vec::new());
+
+    let _spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some((guard, used)) = claimed.as_mut() {
+            let first = guard.local_addr().unwrap().port();
+            while *used + 1 < BLOCK {
+                *used += 1;
+                if TcpListener::bind(("0.0.0.0", first + *used)).is_ok() {
+                    return first + *used;
+                }
+            }
+        }
+        let guard = (10_000..32_000)
+            .step_by(BLOCK as usize)
+            .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+            .expect("no free block of ports");
+        if let Some((full, _)) = claimed.replace((guard, 0)) {
+            GUARDS.lock().unwrap().push(full);
         }
     }
-    panic!("no free port");
 }
 
 pub struct Pyx {
@@ -62,6 +83,7 @@ impl Pyx {
         let config = dir.path().join("pyx.yaml");
         std::fs::write(&config, yaml).unwrap();
         let log = std::fs::File::create(dir.path().join("log")).unwrap();
+        let _spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let child = Command::new(bin())
             .args(["--log-level", "debug", "--workers", "2", "--config"])
             .arg(&config)
