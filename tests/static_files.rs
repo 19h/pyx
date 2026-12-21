@@ -196,3 +196,27 @@ fn pipes_and_files_with_a_slash_are_not_served() {
     assert_eq!(s.get("/pipe", "").status, 404);
     assert_eq!(s.get("/f.txt/", "").status, 404);
 }
+
+#[test]
+fn unreadable_directories_are_forbidden() {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = Tree::new(&[("locked/file", "secret")]);
+    let locked = tree.path().join("locked");
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&locked).is_ok() {
+        return mode(0o700); // root ignores permissions
+    }
+    let port = free_port();
+    let root = tree.path().display();
+    let _pyx = Pyx::start(
+        &format!(
+            "hosts:\n  \"localhost:{port}\":\n    listen: {{host: 127.0.0.1, port: {port}}}\n    \
+             paths: {{\"/\": {{file.dir: \"{root}\", file.dirlisting: ON}}}}\n"
+        ),
+        &[port],
+    );
+    let status = ["/locked/file", "/locked/"].map(|path| get(port, path).status);
+    mode(0o700);
+    assert_eq!(status, [403, 403]);
+}

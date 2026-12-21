@@ -43,7 +43,9 @@ fn hosts_answer_only_on_their_listener() {
         assert_eq!(ask(internal, "/", &line), ok("internal"));
         assert_eq!(ask(public, "/", &line).0, 404, "internal host reachable from outside");
     }
-    assert_eq!(ask(public, "/", &format!("Host: [::1]:{public}\r\n")), ok("v6"));
+    for host in ["[::1]", &format!("[::1]:{public}")] {
+        assert_eq!(ask(public, "/", &format!("Host: {host}\r\n")), ok("v6"), "{host}");
+    }
 }
 
 #[test]

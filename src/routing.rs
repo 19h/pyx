@@ -201,11 +201,7 @@ impl Router {
         Self { hosts: by_name }
     }
 
-    /// Route a request that arrived on `listener`.
-    ///
-    /// SECURITY: `host` is chosen by the client, so only hosts bound to the listener that
-    /// accepted the connection are considered. The port in `host` only breaks ties.
-    pub fn route(&self, listener: SocketAddr, host: &str, path: &str) -> Option<MatchResult> {
+    fn entry(&self, listener: SocketAddr, host: &str) -> Option<&HostEntry> {
         let (hostname, port) = split_host(host);
         let bound = || {
             self.hosts
@@ -214,11 +210,18 @@ impl Router {
                 .flatten()
                 .filter(|h| h.is_bound_to(listener))
         };
-        let entry = bound()
+        bound()
             .find(|h| port.is_some() && h.port == port)
             .or_else(|| bound().find(|h| h.port == Some(listener.port())))
-            .or_else(|| bound().next())?;
+            .or_else(|| bound().next())
+    }
 
+    /// Route a request that arrived on `listener`.
+    ///
+    /// SECURITY: `host` is chosen by the client, so only hosts bound to the listener that
+    /// accepted the connection are considered. The port in `host` only breaks ties.
+    pub fn route(&self, listener: SocketAddr, host: &str, path: &str) -> Option<MatchResult> {
+        let entry = self.entry(listener, host)?;
         let result = entry.matcher.match_path(path);
         match &result {
             Some(r) => trace!("Matched {} {} -> {:?}", host, path, r.matched_path),
@@ -237,6 +240,24 @@ mod tests {
     fn route(router: &Router, host: &str, path: &str) -> Option<MatchResult> {
         let port = split_host(host).1.unwrap_or(443);
         router.route(SocketAddr::from(([0, 0, 0, 0], port)), host, path)
+    }
+
+    #[test]
+    fn port_chooses_between_entries_of_one_name() {
+        let listener: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let hosts = ["a.test", "a.test:443", "a.test:8443"].map(|name| {
+            let mut host = make_test_host();
+            host.listen = Some(listener);
+            (name.to_string(), Arc::new(host))
+        });
+        let router = Router::new(&hosts.into_iter().collect());
+        let chosen = |host: &str| router.entry(listener, host).map(|e| e.port);
+        assert_eq!(chosen("a.test:8443"), Some(Some(8443)));
+        assert_eq!(chosen("a.test:443"), Some(Some(443)));
+        // No port, or one that is not configured: the listener's
+        assert_eq!(chosen("a.test"), Some(Some(443)));
+        assert_eq!(chosen("a.test:1"), Some(Some(443)));
+        assert_eq!(chosen("b.test:443"), None);
     }
 
     #[test]
