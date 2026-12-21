@@ -9,6 +9,14 @@ authors = ["pyx Authors"]
 repository = "https://github.com/psychonautwiki/pyx"
 readme = "README.md"
 
+[lib]
+name = "pyx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pyx"
+path = "src/main.rs"
+
 [dependencies]
 # Async runtime
 tokio = { version = "1.42", features = ["full", "parking_lot"] }
@@ -96,7 +104,9 @@ h3-quinn = "0.0.10"
 minify-html = "0.18.1"
 
 [dev-dependencies]
-tokio-test = "0.4"
+proptest = "1"
+tokio-tungstenite = "0.24"
+rcgen = "0.14"
 tempfile = "3.14"
 reqwest = { version = "0.12", features = ["rustls-tls"] }
 criterion = { version = "0.5", features = ["async_tokio"] }

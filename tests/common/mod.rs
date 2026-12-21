@@ -1,0 +1,338 @@
+//! Shared end-to-end harness. Tests drive the real `pyx` binary over sockets.
+#![allow(dead_code)]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Path of the binary under test. `PYX_BIN` lets the suite run against a release build.
+pub fn bin() -> PathBuf {
+    std::env::var_os("PYX_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_pyx")))
+}
+
+/// Pick a free port below the ephemeral range, so outgoing connections cannot take it.
+pub fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = (std::process::id() % 200) as u16 * 100;
+    for _ in 0..20_000 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 10_000 + (base.wrapping_add(n) % 20_000);
+        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port");
+}
+
+pub struct Pyx {
+    child: Child,
+    dir: tempfile::TempDir,
+    expect_exit: bool,
+}
+
+impl Pyx {
+    /// Start pyx with `yaml` and wait until every port in `ports` accepts connections.
+    pub fn start(yaml: &str, ports: &[u16]) -> Self {
+        let mut pyx = Self::spawn(yaml);
+        let deadline = Instant::now() + IO_TIMEOUT;
+        for &port in ports {
+            while TcpStream::connect(("127.0.0.1", port)).is_err() {
+                if let Some(status) = pyx.child.try_wait().unwrap() {
+                    panic!("pyx exited early with {status}\n{}", pyx.logs());
+                }
+                assert!(Instant::now() < deadline, "port {port} never opened\n{}", pyx.logs());
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        pyx
+    }
+
+    /// Start pyx without waiting for it to listen.
+    pub fn spawn(yaml: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pyx.yaml");
+        std::fs::write(&config, yaml).unwrap();
+        let log = std::fs::File::create(dir.path().join("log")).unwrap();
+        let child = Command::new(bin())
+            .args(["--log-level", "debug", "--workers", "2", "--config"])
+            .arg(&config)
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap();
+        Self { child, dir, expect_exit: false }
+    }
+
+    pub fn logs(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Wait for the process to exit by itself.
+    pub fn wait_exit(&mut self, limit: Duration) -> Option<ExitStatus> {
+        self.expect_exit = true;
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Pyx {
+    fn drop(&mut self) {
+        let died = self.child.try_wait().ok().flatten();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if thread::panicking() {
+            eprintln!("--- pyx log ---\n{}", self.logs());
+        } else if let (Some(status), false) = (died, self.expect_exit) {
+            panic!("pyx died during the test: {status}\n{}", self.logs());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Send exact bytes and return everything received until the peer closes.
+pub fn raw(port: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    // The server may reject and close before reading everything.
+    let _ = stream.write_all(bytes);
+    let mut out = Vec::new();
+    let _ = stream.read_to_end(&mut out);
+    out
+}
+
+pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+pub fn parse_reply(raw: &[u8]) -> Reply {
+    let end = find(raw, b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no complete response: {:?}", String::from_utf8_lossy(raw)));
+    let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.to_string(), v.trim().to_string()))
+        .collect();
+    let mut body = raw[end + 4..].to_vec();
+    if headers.iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
+    }) {
+        body = dechunk(&body);
+    }
+    Reply { status, headers, body }
+}
+
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(eol) = find(raw, b"\r\n") {
+        let size = std::str::from_utf8(&raw[..eol]).unwrap();
+        let size = usize::from_str_radix(size.split(';').next().unwrap().trim(), 16).unwrap();
+        if size == 0 || raw.len() < eol + 2 + size {
+            break;
+        }
+        out.extend_from_slice(&raw[eol + 2..eol + 2 + size]);
+        raw = &raw[(eol + 4 + size).min(raw.len())..];
+    }
+    out
+}
+
+/// One HTTP/1.1 request with an untouched target. `extra` is raw header lines ending in CRLF.
+pub fn request(port: u16, method: &str, target: &str, host: &str, extra: &str, body: &[u8]) -> Reply {
+    let mut bytes =
+        format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{extra}\r\n")
+            .into_bytes();
+    bytes.extend_from_slice(body);
+    parse_reply(&raw(port, &bytes))
+}
+
+pub fn get(port: u16, target: &str) -> Reply {
+    request(port, "GET", target, &format!("localhost:{port}"), "", b"")
+}
+
+/// What a scripted backend does with each connection, after reading one request.
+#[derive(Clone)]
+pub enum Script {
+    /// Write these bytes, then keep serving requests on the connection.
+    Respond(Vec<u8>),
+    /// Write these bytes, then close.
+    RespondClose(Vec<u8>),
+    /// Never answer.
+    Stall,
+}
+
+pub fn ok_response(body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+/// HTTP/1.1 upstream that records the exact bytes of every request it receives.
+pub struct Backend {
+    pub port: u16,
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Backend {
+    pub fn new(script: Script) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (reqs, conns) = (requests.clone(), connections.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                conns.fetch_add(1, Ordering::SeqCst);
+                let (reqs, script) = (reqs.clone(), script.clone());
+                thread::spawn(move || serve(stream, script, reqs));
+            }
+        });
+        Self { port, requests, connections }
+    }
+
+    pub fn ok(body: &str) -> Self {
+        Self::new(Script::Respond(ok_response(body)))
+    }
+
+    pub fn requests(&self) -> Vec<String> {
+        let reqs = self.requests.lock().unwrap();
+        reqs.iter().map(|r| String::from_utf8_lossy(r).into_owned()).collect()
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+fn serve(mut stream: TcpStream, script: Script, reqs: Arc<Mutex<Vec<Vec<u8>>>>) {
+    let mut buf = Vec::new();
+    while let Some(request) = read_request(&mut stream, &mut buf) {
+        reqs.lock().unwrap().push(request);
+        match &script {
+            Script::Respond(bytes) => {
+                if stream.write_all(bytes).is_err() {
+                    return;
+                }
+            }
+            Script::RespondClose(bytes) => {
+                let _ = stream.write_all(bytes);
+                return;
+            }
+            Script::Stall => {
+                let _ = stream.read(&mut [0]);
+                return;
+            }
+        }
+    }
+}
+
+/// Read one request (Content-Length or chunked), leaving any following bytes in `buf`.
+pub fn read_request(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if let Some(end) = find(buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let value = |name: &str| {
+                head.split("\r\n")
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.trim().to_string())
+            };
+            let total = if value("transfer-encoding").is_some() {
+                let body = &buf[end + 4..];
+                if body.starts_with(b"0\r\n\r\n") {
+                    Some(end + 4 + 5)
+                } else {
+                    find(body, b"\r\n0\r\n\r\n").map(|i| end + 4 + i + 7)
+                }
+            } else {
+                Some(end + 4 + value("content-length").map_or(0, |v| v.parse().unwrap()))
+            };
+            if let Some(total) = total.filter(|t| buf.len() >= *t) {
+                return Some(buf.drain(..total).collect());
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+/// Temporary directory tree.
+pub struct Tree(pub tempfile::TempDir);
+
+impl Tree {
+    pub fn new(files: &[(&str, &str)]) -> Self {
+        let tree = Self(tempfile::tempdir().unwrap());
+        for (name, content) in files {
+            tree.file(name, content.as_bytes());
+        }
+        tree
+    }
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+    pub fn file(&self, name: impl AsRef<Path>, content: &[u8]) {
+        let path = self.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+/// Self-signed certificate and key files for `names`.
+pub fn cert(dir: &Path, stem: &str, names: &[&str]) -> (PathBuf, PathBuf, Vec<u8>) {
+    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    let generated = rcgen::generate_simple_self_signed(names).unwrap();
+    let (c, k) = (dir.join(format!("{stem}.pem")), dir.join(format!("{stem}.key")));
+    std::fs::write(&c, generated.cert.pem()).unwrap();
+    std::fs::write(&k, generated.signing_key.serialize_pem()).unwrap();
+    (c, k, generated.cert.der().to_vec())
+}
+
+pub fn addr(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
