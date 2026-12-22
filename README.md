@@ -1,88 +1,149 @@
 # pyx
 
-pyx is a Rust reverse proxy for HTTP/1.1, HTTP/2, HTTP/3, and WebSockets.
-The same process can terminate TLS, serve static files, and balance TCP connections
-across healthy backends.
+pyx is a reverse proxy and file server in Rust. It speaks HTTP/3 to the
+browser even if your app only speaks HTTP/1.1. In the same H2O-style YAML
+file you can configure a TCP load balancer that accepts [plaintext and TLS
+on one port](#move-tcp-clients-to-tls-one-at-a-time).
 
-## Proxy a local application
+## HTTP/3 with 1% packet loss
 
-Build from the repository root with Rust 1.88 or newer and a C compiler.
+When a queue fills up, slowing down helps. On a noisy link the sender can
+cut its rate in half and still lose one packet in a hundred.
+
+pyx starts each HTTP/3 connection with CUBIC. If loss persists after repeated
+slowdowns, pyx tries sizing the send window from the measured delivery rate.
+The [adaptive controller](src/congestion.rs) requires an initial gain of at
+least 25% and falls back to CUBIC if the gain disappears or loss stays too high.
+
+In this test one HTTP/3 connection carried repeated downloads of a 1 MiB file
+over a simulated 100 Mbit/s link with 40 ms of round-trip delay. Both columns
+show median throughput over three 10-second runs of the same pyx binary.
+
+| Packet loss each way | pyx (default) | pyx (CUBIC only) |
+| --- | ---: | ---: |
+| 0% | 8.1 MB/s | 8.1 MB/s |
+| 1% | **5.0 MB/s** | 0.5 MB/s |
+
+<details>
+<summary>Reproduce the measurements on Linux</summary>
+
+Tested with pyx 0.5.0 in release mode. At 1% random loss the adaptive runs
+delivered 5.6, 3.5, and 5.0 MB/s. In the second run pyx switched back to
+CUBIC. Add `--log-level debug` to the server command to see when it switches.
+
+Start the [local server](#serve-releases-alongside-an-application) below. From
+the repository root, start the [UDP relay](examples/load.rs) in another terminal.
+
+```sh
+cargo build --release --locked --example load
+target/release/examples/load relay 9443:8443 --mbit 100 --delay-ms 20 --loss 100
+```
+
+In a third terminal, run the test client. It skips certificate verification.
+
+```sh
+target/release/examples/load run --protocol h3 --name localhost --port 9443 \
+  --connections 1 --seconds 10 /releases/build.bin
+```
+
+Read `MBps` in the output. Restart the relay and pyx between runs. The relay
+counts drops per 10,000 packets. Use `--loss 0` for the clean link. To force
+CUBIC, add `http3-congestion-control: cubic` at the top of `local.yaml`.
+
+</details>
+
+## Serve releases alongside an application
+
+Serve `/releases` from disk so people can download builds while you restart
+the application on port 3000.
+
+This local example uses Rust 1.88+, a C compiler, and OpenSSL.
 
 ```sh
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
+cd "$(mktemp -d)" && pwd
+mkdir releases
+truncate -s 1M releases/build.bin
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
 ```
 
-Save this as `local.yaml`. It binds to loopback, serves `./public`, and forwards
-`/api` to an application on port 3000.
+Save `local.yaml` in the temporary directory printed above.
 
 ```yaml
+http3-enabled: ON
 hosts:
-  "127.0.0.1:8080":
-    listen: {host: 127.0.0.1, port: 8080}
+  "localhost:8443":
+    listen:
+      host: 127.0.0.1
+      port: 8443
+      ssl: {certificate-file: cert.pem, key-file: key.pem}
     paths:
+      "/releases": {file.dir: ./releases, file.dirlisting: ON}
       "/health": {status: ON}
-      "/api": {proxy.reverse.url: "http://127.0.0.1:3000"}
-      "/": {file.dir: ./public}
+      "/": {proxy.reverse.url: "http://127.0.0.1:3000"}
 ```
-
-Validate the configuration and start pyx in the foreground.
 
 ```sh
 pyx --test -c local.yaml && pyx -c local.yaml
 ```
 
-Check the routes from another terminal. If the app is offline, `/health` still
-returns 200 and `/api/users` returns 502.
+With port 3000 idle, try both routes from another terminal. The `-k` flag
+accepts the self-signed test certificate.
 
 ```sh
-curl -fsS http://127.0.0.1:8080/health     # {"status":"ok"} from pyx
-curl -i   http://127.0.0.1:8080/api/users  # GET /api/users on port 3000
-curl -i   http://127.0.0.1:8080/           # ./public/index.html
+curl -ksS -D - -o /dev/null -r 524288- https://localhost:8443/releases/build.bin
+curl -ki https://localhost:8443/
 ```
 
-For files alone, `pyx --serve ./public --port 8080` skips YAML. This mode binds to
-**all IPv4 interfaces** and enables directory listings.
+The first request fetches the last 512 KiB of the build (`206`). The home
+page returns `502` until the app starts. WebSocket upgrades follow the same
+proxy route. The `/health` endpoint checks pyx itself.
 
-## HTTP routing
+pyx [reads files](src/server/file_io.rs) in chunks of at most 256 KiB. The
+[slow reader test](tests/load.rs) stalls 200 HTTP/2 downloads of a 200 MiB
+file and checks that pyx still answers HTTP/3 requests with less than 300 MiB
+of additional resident memory.
 
-pyx selects a host on the receiving listener, then matches the longest path prefix
-at a segment boundary. The `/api` route matches `/api/users`. A request for
-`/apikey` falls through to `./public/apikey`.
+For a quick file listing without TLS or YAML, `pyx --serve ./releases` listens
+on **all IPv4 interfaces** on port 8080.
 
-- **Proxying** keeps the path prefix and query string. pyx pools HTTP and HTTPS
-  connections and handles WebSocket upgrades automatically.
-- **Host forwarding** uses the upstream `Host` by default. Set `proxy.preserve-host: ON`
-  to send the original `Host` over HTTP/1.1. pyx replaces client-supplied
-  `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`.
-- **Header rules** use `proxy.header.set` for requests and `header.set` for responses.
-- **Static files** support ranges and conditional requests. Set `file.send-gzip: ON`
-  globally to serve precompressed `.gz` files.
-- **Basic authentication** uses the most specific `basic-auth` block (path, host,
-  global). Use TLS and restrict config access because passwords are stored in plain text.
+## Move TCP clients to TLS one at a time
 
-## HTTPS and HTTP/3
-
-pyx supports TLS 1.2 and 1.3, selects certificates by SNI, and enables HTTP/2
-by default. This example listens on all IPv4 interfaces. Allow TCP and UDP on
-port 443 for HTTPS and HTTP/3.
+Old log shippers send plaintext to port 1514. Updated shippers start with a
+TLS handshake on the same port. pyx detects the handshake, terminates TLS,
+and forwards plaintext to the collectors.
 
 ```yaml
-http3-enabled: ON
 hosts:
-  "app.example.com:443":
-    listen:
-      port: 443
-      ssl:
-        certificate-file: /etc/pyx/fullchain.pem
-        key-file: /etc/pyx/privkey.pem
-    paths:
-      "/": {proxy.reverse.url: "http://127.0.0.1:3000"}
+  "logs.internal:1514":
+    listen: {type: tcp, host: 10.0.0.10, port: 1514}
+    tls:
+      certificate-file: /etc/pyx/logs.pem
+      key-file: /etc/pyx/logs.key
+      transparent-upgrade: ON
+    backends:
+      - {host: logs1.internal, port: 1514, weight: 200}
+      - {host: logs2.internal, port: 1514, weight: 100}
+    health: {latency-aware: ON, io-timeout: 300000}
 ```
 
-For Let's Encrypt issuance and renewal, replace the PEM settings under `ssl` with
-`letsencrypt: ON` and add this top-level block after accepting the terms. Route
-HTTP-01 challenges on port 80 to pyx and grant it write access to the cache.
+pyx probes each collector with a TCP connection and adjusts the 2:1 weighting
+by connection latency. Once every client uses TLS, set `transparent-upgrade: OFF`
+to refuse plaintext.
+
+## Deploy
+
+If you're migrating from H2O, run `pyx --test -c h2o.yaml` while H2O is
+still listening. Test mode skips port binding and certificate loading. pyx
+supports a subset of H2O YAML, so check warnings for ignored directives such
+as `compress` and custom `access-log` paths. Use `pyx menu <file>` to edit the config.
+
+For public HTTPS, set the hostname and bind to the public address on port
+443. Allow TCP and UDP. pyx advertises HTTP/3 via `Alt-Svc`. For Let's Encrypt, use
+`ssl: {letsencrypt: ON}` under `listen`, route HTTP-01 challenges on port 80
+to pyx, and add this top-level block after accepting the terms.
 
 ```yaml
 letsencrypt:
@@ -91,49 +152,18 @@ letsencrypt:
   cache-dir: /var/lib/pyx/letsencrypt
 ```
 
-## TCP load balancing
-
-With both backends healthy, `db1` receives about twice as many new connections as `db2`.
-
-```yaml
-hosts:
-  "db:5432":
-    listen: {type: tcp, host: 127.0.0.1, port: 5432}
-    backends:
-      - {host: db1.internal, port: 5432, weight: 2}
-      - {host: db2.internal, port: 5432, weight: 1}
-    health: {interval: 5000, timeout: 2000}
-```
-
-pyx waits 5 seconds between rounds of TCP probes and allows 2 seconds per
-connection attempt. Three consecutive failures remove a backend from rotation
-and three successes restore it.
-
-Under `health`, set `latency-aware: ON` to reduce traffic to slower backends and
-adjust `io-timeout` for idle connections (default 30,000 ms). To terminate TLS on
-a TCP listener, put `certificate-file` and `key-file` under a host-level `tls` block.
-
-## Operations
-
-The default config is `/etc/pyx/pyx.yaml`. Use `pyx menu <file>` for interactive editing.
-pyx supports a subset of H2O YAML. Check `pyx --test` warnings for ignored directives.
-Test mode skips port binding, certificate loading, and backend connections.
-
-| Global setting | Default | Scope |
+| Global setting | Default | What it limits |
 | --- | ---: | --- |
-| `limit-request-body` | 10485760 | Bytes per proxied request (10 MiB) |
-| `proxy.timeout.io` | 30000 | Milliseconds without I/O progress |
-| `max-connections` | 10000 | Concurrent client connections across all listeners |
-| `max-connections-per-ip` | 100 | HTTP connections per IPv4 address or IPv6 /64. Set to 0 for unlimited |
-
-Clients behind one load balancer can share the same per-IP limit. Use `--json-logs`
-for structured output and `--log-level debug` for diagnostics.
+| `max-connections` | 100000 | Client connections across all listeners |
+| `max-connections-per-ip` | 100 | HTTP connections per IPv4 address or IPv6 /64 |
+| `limit-request-body` | 10485760 | Proxied request body in bytes (10 MiB) |
+| `proxy.timeout.io` | 30000 | Milliseconds without upload progress or a response from the upstream |
 
 ### systemd
 
-Use absolute paths in `/etc/pyx/pyx.yaml`. The commands below assume a `pyx` account
-with read access to the config, keys, certificates, and static files. The installer
-enables the unit and runs `systemctl restart`. Without `--user`, the service runs as root.
+Use absolute paths in `/etc/pyx/pyx.yaml`. The `pyx` account needs read access
+to the config, certificates, keys, and files, plus write access to the ACME
+cache if enabled. Run from the repository root.
 
 ```sh
 sudo install -m 0755 target/release/pyx /usr/local/bin/pyx
@@ -142,7 +172,8 @@ sudo /usr/local/bin/pyx service install /etc/pyx/pyx.yaml --user pyx
 journalctl -u pyx -f
 ```
 
-Validate changes before `sudo systemctl restart pyx`. SIGTERM or Ctrl-C stops new
-connections and allows up to 30 seconds to drain. A second signal exits immediately.
+The installer enables the unit and runs `systemctl restart`. Without `--user`
+the service runs as root. On SIGTERM, pyx gives existing connections up to
+30 seconds to finish. A second signal forces immediate exit.
 
 [MIT license](LICENSE)
