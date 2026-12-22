@@ -40,9 +40,12 @@ fn ranges_match_reference_slice() {
         failure_persistence: None, ..ProptestConfig::default()
     });
     let num = || prop_oneof![0u64..40, Just(u64::MAX)];
-    runner.run(&(0usize..30, proptest::option::of(num()), proptest::option::of(num())), |(len, a, b)| {
-        prop_assume!(a.is_some() || b.is_some());
-        prop_assume!(!matches!((a, b), (Some(a), Some(b)) if a > b));
+    let range = prop_oneof![
+        num().prop_map(|first| (Some(first), None)),
+        num().prop_map(|suffix| (None, Some(suffix))),
+        (num(), num()).prop_map(|(a, b)| (Some(a.min(b)), Some(a.max(b)))),
+    ];
+    runner.run(&(0usize..30, range), |(len, (a, b))| {
         let data: Vec<u8> = (0..len as u8).map(|i| b'A' + i).collect();
         let name = format!("f{len}");
         if !s.tree.path().join(&name).exists() { s.tree.file(&name, &data); }

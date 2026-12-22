@@ -195,11 +195,25 @@ async fn lossy_link(to: u16) -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lossy_links_stay_usable() {
+    // Other processes can delay packets enough to spoil a measurement.
+    let mut attempts = Vec::new();
+    while attempts.len() < 3 {
+        let [adaptive, cubic] = lossy_link_times().await;
+        attempts.push((adaptive, cubic));
+        if adaptive * 2.0 < cubic {
+            return;
+        }
+    }
+    panic!("adaptive is not faster: {attempts:?}");
+}
+
+/// Seconds per byte with each congestion control
+async fn lossy_link_times() -> [f64; 2] {
     let tree = Tree::new(&[]);
     let content: Vec<u8> = (0..12_000_000u32).map(|i| (i ^ (i >> 8)) as u8).collect();
     tree.file("big", &content);
-    let mut times = Vec::new();
-    for control in ["adaptive", "cubic"] {
+    let mut times = [0.0; 2];
+    for (time, control) in times.iter_mut().zip(["adaptive", "cubic"]) {
         let port = free_port();
         let (cert, key, _) = cert(tree.path(), control, &["a.test"]);
         let _pyx = Pyx::start(
@@ -216,9 +230,9 @@ async fn lossy_links_stay_usable() {
         let range = format!("bytes=0-{}", size - 1);
         let reply = client.send("GET", "/big", &[("range", &range)], b"").await.unwrap();
         assert!(reply.status == 206 && reply.body == content[..size], "{control}");
-        times.push(start.elapsed().as_secs_f64() / size as f64);
+        *time = start.elapsed().as_secs_f64() / size as f64;
     }
-    assert!(times[0] * 2.0 < times[1], "adaptive is not faster: {times:?}");
+    times
 }
 
 #[test]
