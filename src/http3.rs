@@ -5,6 +5,7 @@
 
 use crate::BoxError;
 use crate::config::{Http3Config, TlsListenerConfig};
+use crate::server::executor::Tasks;
 use crate::server::{ClientConnection, Server, Transport};
 
 use bytes::{Buf, Bytes};
@@ -13,12 +14,14 @@ use http::{HeaderMap, Request, Response, header};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, SizeHint};
 use quinn::crypto::rustls::QuicServerConfig;
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tracing::{debug, info, trace};
 
 /// ALPN protocol identifier for HTTP/3
@@ -181,8 +184,8 @@ impl Http3Server {
                 .build(h3_quinn::Connection::new(connection))
                 .await?;
 
-        // Dropping the set cancels what is still running when the connection breaks
-        let mut requests = tokio::task::JoinSet::new();
+        // Dropped with the connection, which cancels what is still running when it breaks
+        let mut requests = Tasks::default();
         let shutdown = self.server.limits.shutdown();
         tokio::pin!(shutdown);
         let mut stopping = false;
@@ -191,7 +194,7 @@ impl Http3Server {
         loop {
             let accepted = tokio::select! {
                 accepted = h3_conn.accept() => accepted,
-                Some(_) = requests.join_next() => continue,
+                () = poll_fn(|cx| requests.poll_run(cx)), if !requests.is_empty() => continue,
                 _ = &mut shutdown, if !stopping => {
                     stopping = true;
                     h3_conn.shutdown(0).await?;
@@ -233,7 +236,7 @@ impl Http3Server {
             }
         }
 
-        while requests.join_next().await.is_some() {}
+        poll_fn(|cx| requests.poll_run(cx)).await;
         Ok(())
     }
 }
@@ -268,15 +271,15 @@ fn open_endpoint(
     )
 }
 
-/// Body of an HTTP/3 request, checked against its Content-Length.
-///
-/// Dropping it tells the client to stop sending. `stop_sending` would panic while a read is
-/// pending.
+/// Body of an HTTP/3 request, checked against its Content-Length
 struct RequestBody<S>
 where
     S: h3::quic::RecvStream,
 {
-    stream: RequestStream<S, Bytes>,
+    /// None only while being dropped
+    stream: Option<RequestStream<S, Bytes>>,
+    /// Takes back the stream if the body is dropped before its end
+    unread: Option<oneshot::Sender<RequestStream<S, Bytes>>>,
     /// Bytes still to come, if announced
     remaining: Option<u64>,
     /// Held back until the end of the stream shows that nothing follows it
@@ -294,6 +297,25 @@ where
     }
 }
 
+impl<S> Drop for RequestBody<S>
+where
+    S: h3::quic::RecvStream,
+{
+    fn drop(&mut self) {
+        // After an error, dropping the stream at once stops the client.
+        if !self.done && let (Some(stream), Some(unread)) = (self.stream.take(), self.unread.take()) {
+            let _ = unread.send(stream);
+        }
+    }
+}
+
+/// Wait briefly for the end of a request whose body nobody read. Dropping the stream tells the
+/// client to stop sending, and some clients then fail although the response is complete.
+async fn await_end<S: h3::quic::RecvStream>(mut stream: RequestStream<S, Bytes>) {
+    // Any data means that there is a body, which is not worth receiving.
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.recv_data()).await;
+}
+
 impl<S> hyper::body::Body for RequestBody<S>
 where
     S: h3::quic::RecvStream + Unpin,
@@ -306,7 +328,8 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         while !self.done {
-            let data = match ready!(self.stream.poll_recv_data(cx)) {
+            let Some(stream) = &mut self.stream else { break };
+            let data = match ready!(stream.poll_recv_data(cx)) {
                 Ok(Some(mut data)) => data.copy_to_bytes(data.remaining()),
                 Ok(None) => {
                     if self.remaining.is_some_and(|n| n > 0) {
@@ -387,7 +410,14 @@ where
         }
     };
     let is_head = request.method() == http::Method::HEAD;
-    let body = RequestBody { stream: receiver, remaining, last: None, done: false };
+    let (unread, mut returned) = oneshot::channel();
+    let body = RequestBody {
+        stream: Some(receiver),
+        unread: Some(unread),
+        remaining,
+        last: None,
+        done: false,
+    };
     let response = server.handle_request(request.map(|()| body), client).await;
 
     let (parts, mut body) = response.into_parts();
@@ -413,6 +443,9 @@ where
     }
 
     stream.finish().await?;
+    if let Ok(receiver) = returned.try_recv() {
+        await_end(receiver).await;
+    }
     Ok(())
 }
 

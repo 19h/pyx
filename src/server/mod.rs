@@ -3,6 +3,7 @@
 //! This module contains the main HTTP/HTTPS server that handles incoming
 //! connections, routes requests, and dispatches to appropriate handlers.
 
+pub(crate) mod executor;
 mod file_io;
 pub mod static_files;
 
@@ -28,7 +29,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use executor::{ConnectionExecutor, WithTasks};
+use hyper_util::rt::TokioIo;
 use static_files::serve_static;
 use parking_lot::Mutex;
 use std::convert::Infallible;
@@ -442,7 +444,8 @@ impl Server {
         let io = TokioIo::new(stream);
         let server = Arc::clone(&self);
 
-        let mut builder = http2::Builder::new(TokioExecutor::new());
+        let executor = ConnectionExecutor::default();
+        let mut builder = http2::Builder::new(executor.clone());
 
         // HTTP/2 specific settings from config
         let h2_config = &self.config.http2;
@@ -471,7 +474,8 @@ impl Server {
             io,
             service_fn(move |req| Arc::clone(&server).serve(req, client.clone())),
         );
-        drive(connection, stop, |c| c.graceful_shutdown()).await?;
+        let connection = WithTasks::new(connection, executor);
+        drive(connection, stop, |c| Pin::new(&mut c.get_mut().connection).graceful_shutdown()).await?;
 
         Ok(())
     }

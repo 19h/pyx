@@ -38,7 +38,6 @@ instant-acme = { version = "0.8.5", default-features = false, features = ["aws-l
 x509-parser = "0.18"
 
 # Allocator, much faster than the C library's when many threads share data
-mimalloc = { version = "0.1", default-features = false }
 
 # Configuration
 serde = { version = "1.0", features = ["derive"] }
@@ -79,6 +78,9 @@ quinn = { version = "0.11", default-features = false, features = ["log", "runtim
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 minify-html = "0.18.1"
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.7"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "net", "process"] }

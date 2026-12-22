@@ -73,8 +73,16 @@ fn read_cached(file: &File, offset: u64, length: usize) -> Option<Bytes> {
     };
     let offset = libc::off64_t::try_from(offset).ok()?;
     // SAFETY: `target` describes writable memory owned by `buffer`, which outlives the call.
-    let read = unsafe { libc::preadv2(file.as_raw_fd(), &target, 1, offset, libc::RWF_NOWAIT) };
-    let read = usize::try_from(read).ok().filter(|n| *n > 0)?;
+    let read = |flags| unsafe { libc::preadv2(file.as_raw_fd(), &target, 1, offset, flags) };
+    let mut result = read(libc::RWF_NOWAIT);
+    if result < 0
+        && io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP)
+        && rustix::fs::fstatfs(file).is_ok_and(|fs| fs.f_type == libc::TMPFS_MAGIC)
+    {
+        // Already in memory, so there is nothing to wait for
+        result = read(0);
+    }
+    let read = usize::try_from(result).ok().filter(|n| *n > 0)?;
     // SAFETY: the kernel has just written this many bytes, at most `iov_len`.
     unsafe { buffer.set_len(read) };
     Some(buffer.freeze())

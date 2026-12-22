@@ -26,6 +26,23 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Backend { port: u16 },
+    /// Pass UDP packets on to another local port, later or not at all
+    Relay {
+        from: u16,
+        to: u16,
+        /// Delay in each direction
+        #[arg(long, default_value_t = 20)]
+        delay_ms: u64,
+        /// Lost packets per 10,000 in each direction
+        #[arg(long, default_value_t = 0)]
+        loss: u64,
+        /// Bandwidth towards the client in Mbit/s, shared by all connections (0: unlimited)
+        #[arg(long, default_value_t = 0)]
+        mbit: u64,
+        /// Bytes that can wait for the bandwidth before packets are dropped
+        #[arg(long, default_value_t = 500_000)]
+        queue: u64,
+    },
     Run(Run),
 }
 
@@ -67,6 +84,86 @@ struct Run {
     /// Also report the CPU time used by this process
     #[arg(long)]
     pid: Option<u32>,
+}
+
+/// Send packets that `from` receives through `to`, `delay` later. `target` is None for a
+/// connected socket.
+async fn pass_on(
+    mut packets: tokio::sync::mpsc::UnboundedReceiver<(Instant, Bytes)>,
+    to: Arc<tokio::net::UdpSocket>,
+    target: Option<SocketAddr>,
+) {
+    while let Some((due, packet)) = packets.recv().await {
+        if due > Instant::now() {
+            tokio::time::sleep_until(due.into()).await;
+        }
+        let _ = match target {
+            Some(target) => to.send_to(&packet, target).await,
+            None => to.send(&packet).await,
+        };
+    }
+}
+
+async fn relay(from: u16, to: u16, delay: Duration, loss: u64, mbit: u64, queue: u64) -> Result<()> {
+    use std::collections::hash_map::Entry;
+    use tokio::{net::UdpSocket, sync::mpsc};
+    let open = |port| -> Result<UdpSocket> {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", port))?;
+        #[cfg(unix)]
+        rustix::net::sockopt::set_socket_recv_buffer_size(&socket, 8 << 20)?;
+        socket.set_nonblocking(true)?;
+        Ok(UdpSocket::from_std(socket)?)
+    };
+    // The same packets are lost in every run.
+    let lost = move |random: &mut u64| {
+        *random ^= *random << 13;
+        *random ^= *random >> 7;
+        *random ^= *random << 17;
+        *random % 10_000 < loss
+    };
+    // When the link to the clients has sent everything before
+    let free = Arc::new(std::sync::Mutex::new(Instant::now()));
+    // When the link has sent a packet, or None if it does not fit into the queue
+    let sent = move |bytes: usize| {
+        let now = Instant::now();
+        if mbit == 0 {
+            return Some(now);
+        }
+        let mut free = free.lock().unwrap();
+        let start = now.max(*free);
+        if start - now > Duration::from_nanos(queue * 8_000 / mbit) {
+            return None;
+        }
+        *free = start + Duration::from_nanos(bytes as u64 * 8_000 / mbit);
+        Some(*free)
+    };
+    let outside = Arc::new(open(from)?);
+    let mut clients = std::collections::HashMap::new();
+    let (mut buffer, mut random) = (vec![0; 65_536], 0x9E37_79B9_7F4A_7C15);
+    loop {
+        let (n, client) = outside.recv_from(&mut buffer).await?;
+        if let Entry::Vacant(entry) = clients.entry(client) {
+            let inside = Arc::new(open(0)?);
+            inside.connect(("127.0.0.1", to)).await?;
+            let (send, packets) = mpsc::unbounded_channel();
+            tokio::spawn(pass_on(packets, inside.clone(), None));
+            entry.insert(send);
+            let (send, packets) = mpsc::unbounded_channel();
+            tokio::spawn(pass_on(packets, outside.clone(), Some(client)));
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let (mut buffer, mut random) = (vec![0; 65_536], 0xD1B5_4A32_D192_ED03);
+                while let Ok(n) = inside.recv(&mut buffer).await {
+                    if !lost(&mut random) && let Some(sent) = sent(n) {
+                        let _ = send.send((sent + delay, Bytes::copy_from_slice(&buffer[..n])));
+                    }
+                }
+            });
+        }
+        if !lost(&mut random) {
+            let _ = clients[&client].send((Instant::now() + delay, Bytes::copy_from_slice(&buffer[..n])));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -375,6 +472,9 @@ async fn backend(port: u16) -> Result<()> {
 async fn main() -> Result<()> {
     match Args::parse().command {
         Command::Backend { port } => backend(port).await,
+        Command::Relay { from, to, delay_ms, loss, mbit, queue } => {
+            relay(from, to, Duration::from_millis(delay_ms), loss, mbit, queue).await
+        }
         Command::Run(args) => run(args).await,
     }
 }

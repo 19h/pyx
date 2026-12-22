@@ -212,6 +212,27 @@ async fn http3_uploads_are_streamed_and_their_length_is_checked() {
     assert_eq!(client.get("/").await.status, 200, "the connection still works");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_answers_before_the_request_ends_are_no_error() {
+    let site = site("", "\"/up\": {status: ON}", Tree::new(&[]));
+    let client = Client::connect(Protocol::Http3, site.port, "a.test").await;
+    let mut stream = start_upload(&client, &[]).await;
+    // The whole answer arrives while the client could still send a body.
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    while stream.recv_data().await.unwrap().is_some() {}
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stream.finish().await.expect("stopped although nothing was wrong");
+
+    // A body that nobody wants is stopped soon.
+    let mut stream = start_upload(&client, &[]).await;
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    let mut sent = 0;
+    while stream.send_data(Bytes::from(vec![0; 100_000])).await.is_ok() {
+        sent += 1;
+        assert!(sent < 1_000, "still receiving");
+    }
+}
+
 #[test]
 fn sessions_resume_on_every_listener_after_many_others() {
     let tree = Tree::new(&[]);
