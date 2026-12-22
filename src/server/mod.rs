@@ -170,8 +170,9 @@ impl Server {
         })
     }
 
-    /// Load the certificates of every host with ssl settings
-    fn load_certificates(&self) {
+    /// Load the certificates of every host with ssl settings, and those from Let's Encrypt that
+    /// are already there. Call this before accepting connections.
+    pub fn load_certificates(&self) {
         for (host_name, host) in &self.raw_config.hosts {
             let Some(ssl) = host.listen.as_ref().and_then(|l| l.ssl.as_ref()) else {
                 continue;
@@ -183,6 +184,9 @@ impl Server {
                 && let Err(e) = self.tls_manager.load_cert(&hostname, cert, key) {
                     error!("Failed to load TLS certificate for {}: {}", hostname, e);
                 }
+        }
+        if let Some(acme_manager) = &self.acme_manager {
+            acme_manager.load_cached_certificates();
         }
     }
 
@@ -198,12 +202,7 @@ impl Server {
             listeners.push((listener, config));
         }
 
-        self.load_certificates();
         let mut running = tokio::task::JoinSet::new();
-
-        if let Some(acme_manager) = &self.acme_manager {
-            acme_manager.load_cached_certificates();
-        }
 
         // Note: LRU cache automatically evicts old entries, no cleanup task needed
 

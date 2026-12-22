@@ -297,6 +297,10 @@ pub fn run() -> anyhow::Result<()> {
 
         let server = server::Server::new(resolved, config, limits.clone());
 
+        // Before any listener starts: without a certificate, handshakes fail, and browsers then
+        // avoid HTTP/3 for a while.
+        server.load_certificates();
+
         // Start HTTP/3 server if enabled
         std::sync::Arc::new(http3::Http3Server::new(server.clone())).start()?;
 
