@@ -12,7 +12,7 @@ use crate::request_path::{MatchKey, decode, strip_route};
 use crate::routing::{request_host, split_host};
 #[cfg(target_os = "linux")]
 use crate::server::file_io::CachedDir;
-use crate::server::file_io::{FileBody, NotCached};
+use crate::server::file_io::{FileBody, NotCached, ServedFile, Storage};
 use crate::server::listing::{self, Directory, ListingStyles};
 use crate::{Body, full_body};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -65,7 +65,7 @@ enum Found {
 }
 
 struct OpenFile {
-    file: fs::File,
+    file: ServedFile,
     metadata: Metadata,
     content_type: &'static str,
     /// The file is the precompressed variant
@@ -92,9 +92,13 @@ pub async fn serve_static<B>(
             let config = config.clone();
             let path = full_path.to_string();
             // File system calls can block for a long time
-            tokio::task::spawn_blocking(move || locate(&config, &path, wants_gzip))
-                .await
-                .map_err(|e| StaticFileError::IoError(e.to_string()))??
+            tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "linux")]
+                CachedDir::examine(&config.root);
+                locate(&config, &path, wants_gzip)
+            })
+            .await
+            .map_err(|e| StaticFileError::IoError(e.to_string()))??
         }
     };
 
@@ -197,7 +201,8 @@ fn open_file(
     let file = fs::File::open(chosen.as_ref().unwrap_or(&plain))?;
     Ok(OpenFile {
         metadata: file.metadata()?,
-        file,
+        // Not known: the path can lead to another file system than that of the root.
+        file: ServedFile::new(file, Storage::MayBlock),
         // By the requested name, not the compressed one
         content_type: content_type(path),
         gzipped: chosen.is_some(),
