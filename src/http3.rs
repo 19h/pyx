@@ -7,27 +7,42 @@ use crate::BoxError;
 use crate::config::{Http3Config, TlsListenerConfig};
 use crate::congestion;
 use crate::limits;
+use crate::quic::{self, End};
 use crate::server::executor::Tasks;
 use crate::server::{ClientConnection, Server, Transport};
 
 use bytes::{Buf, Bytes};
-use h3::server::RequestStream;
+use futures_util::FutureExt;
+use futures_util::future::FusedFuture;
+use h3::server::{RequestResolver, RequestStream};
 use http::{HeaderMap, Request, Response, header};
 use http_body_util::BodyExt;
-use hyper::body::{Frame, SizeHint};
+use hyper::body::{Body as _, Frame, SizeHint};
 use quinn::crypto::rustls::QuicServerConfig;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace};
 
 /// ALPN protocol identifier for HTTP/3
 pub const ALPN_H3: &[u8] = b"h3";
+
+/// Most that one response can be assumed to hold unread
+const RESPONSE_SHARE: u64 = 8 << 20;
+
+/// Unread data that browsers allow on one connection, with some to spare. Chromium allows 15 MB
+/// at first, and later 1.5 times as much as for a single response.
+const CONNECTION_SHARE: u64 = 12 << 20;
+
+/// How long a connection stays open for clients that have not yet seen that they should use a
+/// new one. Requests on a connection that closes can fail.
+const RETIRED: Duration = Duration::from_secs(30);
 
 /// HTTP/3 server statistics
 #[derive(Default)]
@@ -44,6 +59,26 @@ pub struct Http3Stats {
     pub handshakes_completed: AtomicU64,
     /// QUIC handshakes failed
     pub handshakes_failed: AtomicU64,
+}
+
+/// The QUIC endpoints of a running server
+pub struct Listeners(Vec<quinn::Endpoint>);
+
+impl Listeners {
+    /// Close all connections before the program ends. Clients that are not told so wait for
+    /// answers until they give up, which takes browsers 30 seconds.
+    pub async fn close(self) {
+        for endpoint in &self.0 {
+            endpoint.close(quic::error_code(h3::error::Code::H3_NO_ERROR.value()), b"");
+        }
+        // Sent at once, but the endpoints also wait for late packets.
+        let idle = async {
+            for endpoint in &self.0 {
+                endpoint.wait_idle().await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), idle).await;
+    }
 }
 
 /// HTTP/3 server instance
@@ -64,10 +99,10 @@ impl Http3Server {
 
     /// Open HTTP/3 listeners for all TLS-enabled listeners (same ports as HTTPS) and serve
     /// them in the background. Fails if any of them cannot be opened.
-    pub fn start(self: Arc<Self>) -> anyhow::Result<()> {
+    pub fn start(self: Arc<Self>) -> anyhow::Result<Listeners> {
         if !self.config().enabled {
             debug!("HTTP/3 is disabled, not starting QUIC listeners");
-            return Ok(());
+            return Ok(Listeners(Vec::new()));
         }
 
         let mut endpoints = Vec::new();
@@ -85,10 +120,10 @@ impl Http3Server {
             info!("No TLS listeners configured, HTTP/3 not available");
         }
 
-        for (addr, endpoint) in endpoints {
-            tokio::spawn(Arc::clone(&self).serve(addr, endpoint));
+        for (addr, endpoint) in &endpoints {
+            tokio::spawn(Arc::clone(&self).serve(*addr, endpoint.clone()));
         }
-        Ok(())
+        Ok(Listeners(endpoints.into_iter().map(|(_, endpoint)| endpoint).collect()))
     }
 
     /// Accept connections on a QUIC endpoint
@@ -98,10 +133,7 @@ impl Http3Server {
         loop {
             let incoming = tokio::select! {
                 incoming = endpoint.accept() => incoming,
-                _ = &mut shutdown => {
-                    endpoint.set_server_config(None);
-                    return endpoint.wait_idle().await;
-                }
+                _ = &mut shutdown => return endpoint.set_server_config(None),
             };
             let Some(incoming) = incoming else { return };
             let peer_addr = limits::canonical(incoming.remote_address());
@@ -184,16 +216,22 @@ impl Http3Server {
     ) -> anyhow::Result<()> {
         // Create h3 connection using builder pattern
         // Explicitly specify Bytes as the buffer type
-        let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
-            h3::server::builder()
-                .build(h3_quinn::Connection::new(connection))
-                .await?;
+        let mut h3_conn: h3::server::Connection<quic::Connection, Bytes> =
+            h3::server::builder().build(quic::Connection::new(connection)).await?;
 
         // Dropped with the connection, which cancels what is still running when it breaks
         let mut requests = Tasks::default();
+        let unread = Arc::new(Unread::default());
+        let stop = async {
+            tokio::select! {
+                _ = self.server.limits.shutdown() => {}
+                _ = unread.too_much.cancelled() => {}
+            }
+        };
         let shutdown = self.server.limits.shutdown();
-        tokio::pin!(shutdown);
-        let mut stopping = false;
+        tokio::pin!(stop, shutdown);
+        // Whether the client was asked to use another connection, and whether the server stops
+        let (mut retired, mut stopping) = (false, false);
 
         // Accept requests
         loop {
@@ -202,27 +240,40 @@ impl Http3Server {
                 () = poll_fn(|cx| requests.poll_run(cx)), if !requests.is_empty() => continue,
                 _ = &mut shutdown, if !stopping => {
                     stopping = true;
-                    h3_conn.shutdown(0).await?;
                     continue;
                 }
-                // Leaves time for the last response to arrive
-                _ = tokio::time::sleep(Duration::from_secs(1)), if stopping && requests.is_empty() => {
-                    return Ok(());
+                _ = &mut stop, if !retired => {
+                    retired = true;
+                    // Requests beyond this number are refused, so leave room for those already
+                    // on their way.
+                    let more = self.config().max_concurrent_streams as usize;
+                    let mut goaway = pin!(h3_conn.shutdown(more));
+                    poll_fn(|cx| {
+                        // First, or the responses would use up all that may be sent.
+                        let sent = goaway.as_mut().poll(cx);
+                        if sent.is_pending() {
+                            // Cancelling one of them can make room.
+                            let _ = requests.poll_run(cx);
+                        }
+                        sent
+                    })
+                    .await?;
+                    unread.told.cancel();
+                    continue;
                 }
+                // Browsers close it themselves once they know and have everything.
+                _ = tokio::time::sleep(if stopping { Duration::from_secs(1) } else { RETIRED }),
+                    if retired && requests.is_empty() => return Ok(()),
             };
             match accepted {
                 Ok(Some(resolver)) => {
                     self.stats.requests.fetch_add(1, Ordering::Relaxed);
 
+                    let Some(ending) = h3_conn.inner.conn.ending() else { continue };
                     let (server, client) = (Arc::clone(self), client.clone());
+                    let share = Share { unread: Arc::clone(&unread), bytes: 0 };
                     requests.spawn(async move {
-                        let handled = match resolver.resolve_request().await {
-                            Ok((request, stream)) => {
-                                handle_request(&server.server, request, stream, &client).await
-                            }
-                            Err(e) => Err(e.into()),
-                        };
-                        if let Err(e) = handled {
+                        if let Err(e) = server.answer(resolver, ending, share, &client).await {
                             debug!("HTTP/3 request error: {}", e);
                             server.stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
@@ -243,6 +294,83 @@ impl Http3Server {
 
         poll_fn(|cx| requests.poll_run(cx)).await;
         Ok(())
+    }
+
+    /// Handle one request until the client has the whole response. The connection must stay open
+    /// that long.
+    async fn answer(
+        &self,
+        request: RequestResolver<quic::Connection, Bytes>,
+        ending: impl Future<Output = End>,
+        mut share: Share,
+        client: &ClientConnection,
+    ) -> anyhow::Result<()> {
+        let mut ending = pin!(ending.fuse());
+        {
+            let handling = async {
+                let (request, stream) = request.resolve_request().await?;
+                handle_request(&self.server, request, stream, client, &mut share).await
+            };
+            let mut handling = pin!(handling);
+            poll_fn(|cx| match handling.as_mut().poll(cx) {
+                Poll::Pending if ending.as_mut().poll(cx) == Poll::Ready(End::Cancelled) => {
+                    Poll::Ready(Err(anyhow::anyhow!("cancelled by the client")))
+                }
+                handled => handled,
+            })
+            .await?;
+        }
+        if !ending.is_terminated() {
+            ending.await;
+        }
+        Ok(())
+    }
+}
+
+/// What the client may not have read yet of the responses on one connection
+#[derive(Default)]
+struct Unread {
+    bytes: AtomicU64,
+    /// Further requests should use another connection.
+    too_much: CancellationToken,
+    /// The client knows that.
+    told: CancellationToken,
+}
+
+/// The part of one response in [`Unread`]
+struct Share {
+    unread: Arc<Unread>,
+    bytes: u64,
+}
+
+impl Share {
+    /// To be called before sending the response up to `length`.
+    ///
+    /// Clients limit the unread data of all responses on a connection together. When paused
+    /// downloads have used that up, nothing else can be sent, not even the headers of another
+    /// response. So before it can happen, the client is asked to use a new connection from now
+    /// on. One response alone cannot use up everything.
+    ///
+    /// Several paused downloads of a few MB can still do that: they have arrived completely, so
+    /// nothing tells the server that nobody has read them. Closing such a connection is no way
+    /// out. It looks the same when a client reads slowly, and browsers repeat requests whose
+    /// connection was closed, even if they have already had an effect.
+    async fn grow(&mut self, length: u64) {
+        let more = length.min(RESPONSE_SHARE).saturating_sub(self.bytes);
+        if more == 0 {
+            return;
+        }
+        self.bytes += more;
+        if self.unread.bytes.fetch_add(more, Ordering::Relaxed) + more > CONNECTION_SHARE {
+            self.unread.too_much.cancel();
+            self.unread.told.cancelled().await;
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.unread.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -401,6 +529,7 @@ async fn handle_request<S>(
     request: Request<()>,
     stream: RequestStream<S, Bytes>,
     client: &ClientConnection,
+    share: &mut Share,
 ) -> anyhow::Result<()>
 where
     S: h3::quic::BidiStream<Bytes>,
@@ -426,8 +555,12 @@ where
     let response = server.handle_request(request.map(|()| body), client).await;
 
     let (parts, mut body) = response.into_parts();
+    if !is_head {
+        share.grow(body.size_hint().lower()).await;
+    }
     stream.send_response(Response::from_parts(parts, ())).await?;
 
+    let mut sent = 0;
     while !is_head && let Some(frame) = body.frame().await {
         let frame = match frame {
             Ok(frame) => frame,
@@ -438,7 +571,11 @@ where
             }
         };
         match frame.into_data() {
-            Ok(data) => stream.send_data(data).await?,
+            Ok(data) => {
+                sent += data.len() as u64;
+                share.grow(sent).await;
+                stream.send_data(data).await?;
+            }
             Err(frame) => {
                 if let Ok(trailers) = frame.into_trailers() {
                     stream.send_trailers(trailers).await?;

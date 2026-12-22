@@ -11,6 +11,7 @@ pub mod minify;
 pub mod menu;
 pub mod middleware;
 pub mod proxy;
+mod quic;
 pub mod request_path;
 pub mod routing;
 pub mod server;
@@ -306,7 +307,7 @@ pub fn run() -> anyhow::Result<()> {
         server.load_certificates();
 
         // Start HTTP/3 server if enabled
-        std::sync::Arc::new(http3::Http3Server::new(server.clone())).start()?;
+        let quic = std::sync::Arc::new(http3::Http3Server::new(server.clone())).start()?;
 
         let mut signals = Signals::new()?;
         let signal_limits = limits.clone();
@@ -327,6 +328,7 @@ pub fn run() -> anyhow::Result<()> {
         if tokio::time::timeout(SHUTDOWN_TIMEOUT, limits.drained()).await.is_err() {
             info!("Closing connections that are still open");
         }
+        quic.close().await;
         Ok(())
     });
 
