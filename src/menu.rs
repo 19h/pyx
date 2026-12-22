@@ -1,7 +1,7 @@
 //! Interactive configuration wizard for `pyx menu <config-file>`.
 
 use crate::config::{
-    BackendConfig, BasicAuthConfig, Config, HeaderValue, HealthConfig, HostConfig, ListenConfig,
+    BackendConfig, BasicAuthConfig, Config, CongestionControl, HeaderValue, HealthConfig, HostConfig, ListenConfig,
     ListenerType, OnOff, PathConfig, SslConfig, SslSessionResumption, TcpTlsConfig,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -82,6 +82,7 @@ enum FieldId {
     GlobalHttp3Enabled,
     GlobalHttp3MaxConcurrentStreams,
     GlobalHttp3IdleTimeout,
+    GlobalHttp3CongestionControl,
     GlobalHttp3StreamReceiveWindow,
     GlobalHttp3ConnectionReceiveWindow,
     GlobalProxyPreserveHost,
@@ -861,6 +862,11 @@ impl MenuApp {
             FieldId::GlobalHttp3ConnectionReceiveWindow => {
                 self.config.http3_connection_receive_window.to_string()
             }
+            FieldId::GlobalHttp3CongestionControl => match self.config.http3_congestion_control {
+                CongestionControl::Adaptive => "adaptive",
+                CongestionControl::Cubic => "cubic",
+            }
+            .to_string(),
             FieldId::GlobalProxyPreserveHost => onoff(self.config.proxy_preserve_host),
             FieldId::GlobalProxyTimeoutIo => self.config.proxy_timeout_io.to_string(),
             FieldId::GlobalProxyTimeoutKeepalive => self.config.proxy_timeout_keepalive.to_string(),
@@ -1087,6 +1093,13 @@ impl MenuApp {
             }
             FieldId::GlobalHttp3ConnectionReceiveWindow => {
                 set_parse(value, &mut self.config.http3_connection_receive_window)?
+            }
+            FieldId::GlobalHttp3CongestionControl => {
+                self.config.http3_congestion_control = match value.trim() {
+                    "adaptive" => CongestionControl::Adaptive,
+                    "cubic" => CongestionControl::Cubic,
+                    _ => return Err("expected adaptive or cubic".to_string()),
+                }
             }
             FieldId::GlobalProxyTimeoutIo => set_parse(value, &mut self.config.proxy_timeout_io)?,
             FieldId::GlobalProxyTimeoutKeepalive => {
@@ -1671,6 +1684,14 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
         "http3-connection-receive-window",
         "HTTP/3 connection receive window.",
         FieldId::GlobalHttp3ConnectionReceiveWindow,
+        config,
+    );
+    push_field(
+        &mut items,
+        1,
+        "http3-congestion-control",
+        "HTTP/3 congestion control: adaptive or cubic.",
+        FieldId::GlobalHttp3CongestionControl,
         config,
     );
     push_field(

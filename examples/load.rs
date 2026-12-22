@@ -26,10 +26,11 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Backend { port: u16 },
-    /// Pass UDP packets on to another local port, later or not at all
+    /// Pass UDP packets on to other local ports, later or not at all
     Relay {
-        from: u16,
-        to: u16,
+        /// FROM:TO ports. All pairs share the bandwidth.
+        #[arg(required = true)]
+        ports: Vec<String>,
         /// Delay in each direction
         #[arg(long, default_value_t = 20)]
         delay_ms: u64,
@@ -104,7 +105,15 @@ async fn pass_on(
     }
 }
 
-async fn relay(from: u16, to: u16, delay: Duration, loss: u64, mbit: u64, queue: u64) -> Result<()> {
+/// `free` is when the link to the clients has sent everything before.
+async fn relay(
+    (from, to): (u16, u16),
+    delay: Duration,
+    loss: u64,
+    mbit: u64,
+    queue: u64,
+    free: Arc<std::sync::Mutex<Instant>>,
+) -> Result<()> {
     use std::collections::hash_map::Entry;
     use tokio::{net::UdpSocket, sync::mpsc};
     let open = |port| -> Result<UdpSocket> {
@@ -121,8 +130,6 @@ async fn relay(from: u16, to: u16, delay: Duration, loss: u64, mbit: u64, queue:
         *random ^= *random << 17;
         *random % 10_000 < loss
     };
-    // When the link to the clients has sent everything before
-    let free = Arc::new(std::sync::Mutex::new(Instant::now()));
     // When the link has sent a packet, or None if it does not fit into the queue
     let sent = move |bytes: usize| {
         let now = Instant::now();
@@ -472,8 +479,16 @@ async fn backend(port: u16) -> Result<()> {
 async fn main() -> Result<()> {
     match Args::parse().command {
         Command::Backend { port } => backend(port).await,
-        Command::Relay { from, to, delay_ms, loss, mbit, queue } => {
-            relay(from, to, Duration::from_millis(delay_ms), loss, mbit, queue).await
+        Command::Relay { ports, delay_ms, loss, mbit, queue } => {
+            let free = Arc::new(std::sync::Mutex::new(Instant::now()));
+            let delay = Duration::from_millis(delay_ms);
+            let mut relays = Vec::new();
+            for pair in ports {
+                let (from, to) = pair.split_once(':').ok_or("expected FROM:TO")?;
+                let pair = (from.parse()?, to.parse()?);
+                relays.push(relay(pair, delay, loss, mbit, queue, free.clone()));
+            }
+            futures_util::future::try_join_all(relays).await.map(drop)
         }
         Command::Run(args) => run(args).await,
     }

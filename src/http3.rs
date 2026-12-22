@@ -5,6 +5,7 @@
 
 use crate::BoxError;
 use crate::config::{Http3Config, TlsListenerConfig};
+use crate::congestion;
 use crate::server::executor::Tasks;
 use crate::server::{ClientConnection, Server, Transport};
 
@@ -167,6 +168,9 @@ impl Http3Server {
         // Set receive window sizes
         transport_config.stream_receive_window(self.config().stream_receive_window.into());
         transport_config.receive_window(self.config().connection_receive_window.into());
+        transport_config.congestion_controller_factory(congestion::factory(
+            self.config().congestion_control,
+        ));
 
         Ok(server_config)
     }
@@ -588,6 +592,7 @@ mod tests {
             idle_timeout: 60,
             stream_receive_window: 2 * 1024 * 1024,
             connection_receive_window: 4 * 1024 * 1024,
+            ..Default::default()
         };
 
         assert!(config.enabled);
@@ -603,6 +608,7 @@ mod tests {
             idle_timeout: 45,
             stream_receive_window: 512 * 1024,
             connection_receive_window: 1024 * 1024,
+            ..Default::default()
         };
 
         let config2 = config1.clone();
@@ -684,6 +690,7 @@ mod tests {
             idle_timeout: 60,
             stream_receive_window: 512 * 1024,
             connection_receive_window: 1024 * 1024,
+            ..Default::default()
         };
 
         // Verify VarInt conversions work for all config values

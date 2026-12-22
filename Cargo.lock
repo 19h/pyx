@@ -2983,6 +2983,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "quinn",
+ "quinn-proto",
  "ratatui",
  "rcgen",
  "rustix",

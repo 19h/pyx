@@ -3,6 +3,7 @@ mod common;
 use common::*;
 use rustls::pki_types::CertificateDer;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct Site {
     port: u16,
@@ -147,4 +148,75 @@ async fn static_files_match_http1() {
     let head = s.send("a.test", "HEAD", "/files/f.txt", b"").await;
     assert_eq!(head.header("content-length"), Some("10"));
     assert!(s.send("a.test", "GET", "/files/", b"").await.text().contains("f.txt"));
+}
+
+/// Pass UDP packets on in both directions after 10 ms, except every 50th to the client.
+async fn lossy_link(to: u16) -> u16 {
+    use tokio::net::UdpSocket;
+    let outside = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let inside = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    inside.connect(addr(to)).await.unwrap();
+    let port = outside.local_addr().unwrap().port();
+    let client = Arc::new(std::sync::Mutex::new(None));
+    let delay = Duration::from_millis(10);
+    {
+        let (outside, inside, client) = (outside.clone(), inside.clone(), client.clone());
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 65_536];
+            while let Ok((n, from)) = outside.recv_from(&mut buffer).await {
+                *client.lock().unwrap() = Some(from);
+                let (packet, inside) = (buffer[..n].to_vec(), inside.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = inside.send(&packet).await;
+                });
+            }
+        });
+    }
+    tokio::spawn(async move {
+        let mut buffer = vec![0; 65_536];
+        let mut count = 0;
+        while let Ok(n) = inside.recv(&mut buffer).await {
+            count += 1;
+            let client = *client.lock().unwrap();
+            if let Some(client) = client
+                && count % 50 != 0
+            {
+                let (packet, outside) = (buffer[..n].to_vec(), outside.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = outside.send_to(&packet, client).await;
+                });
+            }
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lossy_links_stay_usable() {
+    let tree = Tree::new(&[]);
+    let content: Vec<u8> = (0..12_000_000u32).map(|i| (i ^ (i >> 8)) as u8).collect();
+    tree.file("big", &content);
+    let mut times = Vec::new();
+    for control in ["adaptive", "cubic"] {
+        let port = free_port();
+        let (cert, key, _) = cert(tree.path(), control, &["a.test"]);
+        let _pyx = Pyx::start(
+            &format!(
+                "http3-enabled: ON\nhttp3-congestion-control: {control}\nhosts:\n  \"a.test\":\n    listen: {{host: 127.0.0.1, port: {port}, ssl: {{certificate-file: \"{}\", key-file: \"{}\"}}}}\n    paths: {{\"/\": {{file.dir: \"{}\"}}}}\n",
+                cert.display(), key.display(), tree.path().display()
+            ),
+            &[port],
+        );
+        let client = Client::connect(Protocol::Http3, lossy_link(port).await, "a.test").await;
+        let start = std::time::Instant::now();
+        // Cubic would need much longer, so it gets a smaller part.
+        let size = if control == "cubic" { 1_000_000 } else { content.len() };
+        let range = format!("bytes=0-{}", size - 1);
+        let reply = client.send("GET", "/big", &[("range", &range)], b"").await.unwrap();
+        assert!(reply.status == 206 && reply.body == content[..size], "{control}");
+        times.push(start.elapsed().as_secs_f64() / size as f64);
+    }
+    assert!(times[0] * 2.0 < times[1], "adaptive is not faster: {times:?}");
 }

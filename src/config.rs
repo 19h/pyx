@@ -48,6 +48,16 @@ impl Serialize for ListenerType {
     }
 }
 
+/// How HTTP/3 connections find their sending speed
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CongestionControl {
+    /// Cubic, except on links that keep losing packets regardless of the speed
+    #[default]
+    Adaptive,
+    Cubic,
+}
+
 /// Backend server configuration for TCP proxy
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BackendConfig {
@@ -272,6 +282,10 @@ pub struct Config {
     /// HTTP/3 initial connection receive window size in bytes
     #[serde(default = "default_http3_connection_receive_window")]
     pub http3_connection_receive_window: u32,
+
+    /// HTTP/3 congestion control: adaptive or cubic
+    #[serde(default)]
+    pub http3_congestion_control: CongestionControl,
 
     /// Global proxy.preserve-host setting
     #[serde(default, rename = "proxy.preserve-host")]
@@ -894,6 +908,7 @@ pub struct Http3Config {
     pub stream_receive_window: u32,
     /// Initial connection receive window size in bytes
     pub connection_receive_window: u32,
+    pub congestion_control: CongestionControl,
 }
 
 impl Default for Http3Config {
@@ -904,6 +919,7 @@ impl Default for Http3Config {
             idle_timeout: default_http3_idle_timeout(),
             stream_receive_window: default_http3_stream_receive_window(),
             connection_receive_window: default_http3_connection_receive_window(),
+            congestion_control: CongestionControl::default(),
         }
     }
 }
@@ -1529,6 +1545,7 @@ impl Config {
                 idle_timeout: self.http3_idle_timeout,
                 stream_receive_window: self.http3_stream_receive_window,
                 connection_receive_window: self.http3_connection_receive_window,
+                congestion_control: self.http3_congestion_control,
             },
         })
     }
