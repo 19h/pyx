@@ -81,14 +81,16 @@ const HTTP2_CLIENTS: usize = 8;
 /// Number of simultaneous requests to an upstream from which another client is used
 const REQUESTS_PER_CLIENT: usize = 32;
 
-fn build_connector(http2: bool) -> HttpsConnector<HttpConnector> {
+fn public_roots() -> RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+}
+
+fn build_connector(http2: bool, roots: RootCertStore) -> HttpsConnector<HttpConnector> {
     let mut tcp = HttpConnector::new();
     tcp.enforce_http(false);
     tcp.set_nodelay(true);
     tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
 
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = ClientConfig::builder_with_provider(crate::tls::crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("the provider supports the default TLS versions")
@@ -316,12 +318,16 @@ pub struct ReverseProxy {
 impl ReverseProxy {
     /// Create a new reverse proxy
     pub fn new(config: ProxyConfig) -> Arc<Self> {
-        let connector = build_connector(true);
-        Arc::new(Self {
+        Arc::new(Self::with_roots(config, public_roots()))
+    }
+
+    fn with_roots(config: ProxyConfig, roots: RootCertStore) -> Self {
+        let connector = build_connector(true, roots.clone());
+        Self {
             clients: (0..HTTP2_CLIENTS).map(|_| build_client(connector.clone())).collect(),
-            http1_client: build_client(build_connector(false)),
+            http1_client: build_client(build_connector(false, roots)),
             config,
-        })
+        }
     }
 
     /// Proxy a request to an upstream server. Bodies with a known length are streamed.
@@ -802,6 +808,87 @@ impl ProxyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Send requests at the same time to an HTTP/2 upstream that answers after a while.
+    /// Returns the number of connections used once they are open. (Until the client knows that
+    /// the upstream supports HTTP/2, it opens one for each request.)
+    async fn connections_for_requests(count: usize) -> usize {
+        let certified = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let mut tls = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate],
+                rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                    .unwrap(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, counter) = (acceptor.clone(), counter.clone());
+                tokio::spawn(async move {
+                    let stream = acceptor.accept(stream).await.unwrap();
+                    let id = counter.fetch_add(1, Ordering::SeqCst);
+                    let service = hyper::service::service_fn(move |request: Request<Incoming>| async move {
+                        assert_eq!(request.version(), http::Version::HTTP_2);
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Ok::<_, std::convert::Infallible>(Response::new(crate::full_body(
+                            format!("{} {id}", request.uri().path()),
+                        )))
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .timer(TokioTimer::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let proxy = ReverseProxy::with_roots(ProxyConfig::default(), roots);
+        let upstream = Upstream::parse(&format!("https://localhost:{port}")).unwrap();
+        let none = CompiledHeaders::default();
+        let send = |i: usize| {
+            let route = ProxyRoute {
+                upstream: &upstream,
+                preserve_host: false,
+                proxy_headers: &none,
+                response_headers: &none,
+                client_ip: [127, 0, 0, 1].into(),
+                client_scheme: "https",
+            };
+            let request = Request::get(format!("/{i}")).body(crate::full_body("")).unwrap();
+            let proxy = &proxy;
+            async move {
+                let response = proxy.proxy(request, route).await.unwrap();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                let (path, connection) = body.split_once(' ').unwrap();
+                assert_eq!(path, format!("/{i}"));
+                connection.to_string()
+            }
+        };
+        futures_util::future::join_all((0..count).map(send)).await;
+        let used = futures_util::future::join_all((0..count).map(send)).await;
+        assert_eq!(upstream.active.load(Ordering::SeqCst), 0);
+        used.into_iter().collect::<std::collections::HashSet<_>>().len()
+    }
+
+    #[tokio::test]
+    async fn busy_http2_upstreams_get_several_connections() {
+        assert_eq!(connections_for_requests(10).await, 1);
+        assert_eq!(connections_for_requests(600).await, HTTP2_CLIENTS);
+    }
 
     // =====================================================================
     // parse_upstream_url tests

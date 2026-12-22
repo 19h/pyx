@@ -87,7 +87,13 @@ pub async fn serve_static<B>(
 
     match found {
         Found::File(file) => serve_file(request, file).await,
-        Found::Listing(entries) => Ok(directory_listing(request, entries)),
+        Found::Listing(entries) => {
+            let (uri, is_head) = (request.uri().clone(), request.method() == Method::HEAD);
+            // Sorting and rendering thousands of entries takes a while.
+            tokio::task::spawn_blocking(move || directory_listing(&uri, is_head, entries))
+                .await
+                .map_err(|e| StaticFileError::IoError(e.to_string()))
+        }
         Found::NeedsSlash => {
             // Re-encoded, so that "//host" or "/\\host" cannot point to another site
             let mut location = encode_absolute_path(&decode_path_segments(full_path), true);
@@ -486,9 +492,9 @@ fn read_directory(root: &Path, dir: &Path) -> Result<Vec<DirEntry>, StaticFileEr
 }
 
 /// Generate a beautiful directory listing page
-fn directory_listing<B>(request: &Request<B>, mut entries: Vec<DirEntry>) -> Response<Body> {
+fn directory_listing(uri: &http::Uri, is_head: bool, mut entries: Vec<DirEntry>) -> Response<Body> {
     // Get sort parameter from query string
-    let query = request.uri().query().unwrap_or("");
+    let query = uri.query().unwrap_or("");
     let (sort_by, sort_dir) = parse_sort_params(query);
 
     // Sort entries: directories first, then by selected criteria
@@ -510,9 +516,9 @@ fn directory_listing<B>(request: &Request<B>, mut entries: Vec<DirEntry>) -> Res
         }
     });
 
-    let html = render_directory_html(request.uri().path(), &entries, sort_by, sort_dir);
+    let html = render_directory_html(uri.path(), &entries, sort_by, sort_dir);
     let length = html.len();
-    let body = if request.method() == Method::HEAD {
+    let body = if is_head {
         full_body("")
     } else {
         full_body(html)
