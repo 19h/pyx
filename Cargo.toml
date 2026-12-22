@@ -79,7 +79,8 @@ h3 = "0.0.8"
 h3-quinn = "0.0.10"
 minify-html = "0.18.1"
 
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
+# Only the program uses it, and it does not build with every compiler's AddressSanitizer
+[target.'cfg(not(any(target_env = "msvc", fuzzing)))'.dependencies]
 tikv-jemallocator = "0.7"
 
 [target.'cfg(unix)'.dependencies]
