@@ -220,3 +220,58 @@ async fn lossy_links_stay_usable() {
     }
     assert!(times[0] * 2.0 < times[1], "adaptive is not faster: {times:?}");
 }
+
+#[test]
+fn one_listener_serves_ipv4_and_ipv6() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6");
+        return;
+    }
+    let backend = Backend::ok("hello");
+    let tree = Tree::new(&[]);
+    let (certificate, key, _) = cert(tree.path(), "c", &["a.test"]);
+    let port = free_port();
+    let _pyx = Pyx::start(
+        &format!(
+            "http3-enabled: ON\nhosts:\n  \"a.test:{port}\":\n    listen: {{host: \"::\", port: {port}, ssl: {{certificate-file: \"{}\", key-file: \"{}\"}}}}\n    paths: {{\"/\": {{proxy.reverse.url: \"http://127.0.0.1:{}\"}}}}\n",
+            certificate.display(), key.display(), backend.port
+        ),
+        &[port],
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for ip in ["127.0.0.1", "::1"] {
+        let target = std::net::SocketAddr::new(ip.parse().unwrap(), port);
+        let status = runtime.block_on(http3_status(target));
+        assert_eq!(status, 200, "HTTP/3 over {ip}");
+        let seen = backend.requests().pop().unwrap().to_lowercase();
+        assert!(seen.contains(&format!("x-forwarded-for: {ip}\r\n")), "{seen}");
+
+        let tls = trusting_client(rustls::DEFAULT_VERSIONS);
+        let mut tls = rustls::ClientConnection::new(Arc::new(tls), "a.test".try_into().unwrap()).unwrap();
+        let mut tcp = std::net::TcpStream::connect(target).unwrap();
+        let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+        use std::io::{Read, Write};
+        write!(stream, "GET / HTTP/1.1\r\nHost: a.test:{port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        assert_eq!(parse_reply(&reply).status, 200, "TCP over {ip}");
+        let seen = backend.requests().pop().unwrap().to_lowercase();
+        assert!(seen.contains(&format!("x-forwarded-for: {ip}\r\n")), "{seen}");
+    }
+}
+
+async fn http3_status(target: std::net::SocketAddr) -> u16 {
+    let mut tls = trusting_client(&[&rustls::version::TLS13]);
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let config = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let any = if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let mut endpoint = quinn::Endpoint::client(any.parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(config)));
+    let connection = endpoint.connect(target, "a.test").unwrap().await.unwrap();
+    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection)).await.unwrap();
+    tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let uri = format!("https://a.test:{}/", target.port());
+    let mut stream = sender.send_request(http::Request::get(uri).body(()).unwrap()).await.unwrap();
+    stream.finish().await.unwrap();
+    stream.recv_response().await.unwrap().status().as_u16()
+}

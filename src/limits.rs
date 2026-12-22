@@ -175,12 +175,18 @@ pub fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(BACKLOG)
 }
 
+/// Listeners on `::` see IPv4 clients as `::ffff:192.0.2.1`. Upstreams and logs should get the
+/// real address.
+pub fn canonical(peer: SocketAddr) -> SocketAddr {
+    SocketAddr::new(peer.ip().to_canonical(), peer.port())
+}
+
 /// Accept a connection, waiting between failed attempts
 pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
     loop {
         match listener.accept().await {
-            Ok(connection) => return connection,
+            Ok((stream, peer)) => return (stream, canonical(peer)),
             // Concerns only the one connection
             Err(e) if matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted) => {}
             Err(e) => {

@@ -6,6 +6,7 @@
 use crate::BoxError;
 use crate::config::{Http3Config, TlsListenerConfig};
 use crate::congestion;
+use crate::limits;
 use crate::server::executor::Tasks;
 use crate::server::{ClientConnection, Server, Transport};
 
@@ -103,7 +104,7 @@ impl Http3Server {
                 }
             };
             let Some(incoming) = incoming else { return };
-            let peer_addr = incoming.remote_address();
+            let peer_addr = limits::canonical(incoming.remote_address());
             let guard = match self.server.limits.acquire(peer_addr.ip()) {
                 Ok(guard) => guard,
                 Err(e) => {
