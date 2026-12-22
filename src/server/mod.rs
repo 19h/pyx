@@ -3,30 +3,33 @@
 //! This module contains the main HTTP/HTTPS server that handles incoming
 //! connections, routes requests, and dispatches to appropriate handlers.
 
+mod file_io;
 pub mod static_files;
 
 use crate::acme::AcmeManager;
-use crate::config::{HeaderRules, ResolvedConfig, RouteAction};
+use crate::config::ResolvedConfig;
 use crate::limits::{ConnectionGuard, ConnectionLimits, accept};
 use crate::minify::minify_html_response;
 use crate::middleware::{
-    apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
+    apply_expires, basic_auth_challenge_response, default_security_headers,
     error_response, is_basic_auth_authorized, redirect_response, status_response,
 };
 use crate::proxy::{
-    ProxyConfig, ProxyError, ProxyRoute, ReverseProxy, WebSocketUpgradeResult, bidirectional_copy,
+    ProxyConfig, ProxyError, ProxyRoute, ReverseProxy, Upstream, WebSocketUpgradeResult, bidirectional_copy,
     is_websocket_upgrade,
 };
-use crate::routing::{MatchResult, Router, request_host, split_host};
+use crate::request_path::normalize_uri;
+use crate::routing::{MatchResult, Router, Target, request_host, split_host};
 use crate::tls::{ALPN_H2, ALPN_HTTP11, NegotiatedProtocol, TlsManager};
 use crate::{Body, BoxError, full_body};
+use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode, header};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use static_files::{StaticFileConfig, serve_static};
+use static_files::serve_static;
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::future::Future;
@@ -50,12 +53,22 @@ pub struct ServerStats {
     pub errors: AtomicU64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Plain,
+    Tls,
+    Quic,
+}
+
 /// What request handling needs to know about the client connection
 #[derive(Clone)]
-struct ClientConnection {
+pub(crate) struct ClientConnection {
     /// Listener that accepted the connection
     listener: SocketAddr,
     peer: SocketAddr,
+    transport: Transport,
+    /// Alt-Svc header that tells the client about HTTP/3 on this port
+    alt_svc: Option<HeaderValue>,
     /// Keeps the connection counted, also after it turns into a WebSocket tunnel
     guard: Arc<ConnectionGuard>,
     /// When the connection was opened or last used for a new request
@@ -63,6 +76,22 @@ struct ClientConnection {
 }
 
 impl ClientConnection {
+    pub(crate) fn new(
+        listener: SocketAddr,
+        peer: SocketAddr,
+        transport: Transport,
+        guard: ConnectionGuard,
+    ) -> Self {
+        Self {
+            listener,
+            peer,
+            transport,
+            alt_svc: None,
+            guard: Arc::new(guard),
+            last_request: Arc::new(Mutex::new(Instant::now())),
+        }
+    }
+
     /// Completes when no new request has come for `limit`
     async fn idle(&self, limit: Duration) {
         loop {
@@ -90,18 +119,21 @@ async fn drive<C: Future>(
     connection.await
 }
 
+fn boxed(response: Response<Full<Bytes>>) -> Response<Body> {
+    response.map(|body| body.map_err(|e| match e {}).boxed())
+}
+
 /// Main HTTP server
 pub struct Server {
-    config: Arc<ResolvedConfig>,
+    pub(crate) config: Arc<ResolvedConfig>,
     raw_config: Arc<crate::config::Config>,
-    router: Arc<Router>,
+    router: Router,
     proxy: Arc<ReverseProxy>,
-    tls_manager: Arc<TlsManager>,
+    pub(crate) tls_manager: Arc<TlsManager>,
     acme_manager: Option<Arc<AcmeManager>>,
     stats: Arc<ServerStats>,
-    global_headers: HeaderRules,
     /// Connection limits for DoS protection
-    limits: Arc<ConnectionLimits>,
+    pub(crate) limits: Arc<ConnectionLimits>,
 }
 
 impl Server {
@@ -111,7 +143,9 @@ impl Server {
         raw_config: crate::config::Config,
         limits: Arc<ConnectionLimits>,
     ) -> Arc<Self> {
-        let router = Arc::new(Router::new(&config.hosts));
+        // Merge global headers with security defaults
+        let global_headers = default_security_headers().merge_with(&config.global_headers);
+        let router = Router::with_global_headers(&config.hosts, &global_headers);
 
         let proxy_config = ProxyConfig {
             io_timeout: config.proxy_timeout_io,
@@ -122,9 +156,6 @@ impl Server {
         let tls_manager = Arc::new(TlsManager::new());
         let acme_manager = AcmeManager::from_config(&raw_config, Arc::clone(&tls_manager));
 
-        // Merge global headers with security defaults
-        let global_headers = default_security_headers().merge_with(&config.global_headers);
-
         Arc::new(Self {
             config: Arc::new(config),
             raw_config: Arc::new(raw_config),
@@ -133,24 +164,8 @@ impl Server {
             tls_manager,
             acme_manager,
             stats: Arc::new(ServerStats::default()),
-            global_headers,
             limits,
         })
-    }
-
-    /// Get a reference to the router (for HTTP/3 server)
-    pub fn router(&self) -> Arc<Router> {
-        Arc::clone(&self.router)
-    }
-
-    /// Get a reference to the proxy (for HTTP/3 server)
-    pub fn proxy(&self) -> Arc<ReverseProxy> {
-        Arc::clone(&self.proxy)
-    }
-
-    /// Get the certificates (for HTTP/3 server)
-    pub fn tls_manager(&self) -> Arc<TlsManager> {
-        Arc::clone(&self.tls_manager)
     }
 
     /// Load the certificates of every host with ssl settings
@@ -245,6 +260,11 @@ impl Server {
             None => None,
         };
 
+        // HTTP/3 uses the same port as HTTPS.
+        let alt_svc = (tls_acceptor.is_some() && self.config.http3.enabled)
+            .then(|| HeaderValue::try_from(format!("h3=\":{}\"; ma=86400", addr.port())))
+            .transpose()?;
+
         let shutdown = self.limits.shutdown();
         tokio::pin!(shutdown);
         loop {
@@ -254,7 +274,7 @@ impl Server {
             };
 
             let guard = match self.limits.acquire(peer_addr.ip()) {
-                Ok(guard) => Arc::new(guard),
+                Ok(guard) => guard,
                 Err(e) => {
                     warn!("Rejecting {}: {}", peer_addr, e);
                     continue;
@@ -267,12 +287,9 @@ impl Server {
 
             let server = Arc::clone(&self);
             let tls_acceptor = tls_acceptor.clone();
-            let client = ClientConnection {
-                listener: addr,
-                peer: peer_addr,
-                guard,
-                last_request: Arc::new(Mutex::new(Instant::now())),
-            };
+            let transport = if tls_acceptor.is_some() { Transport::Tls } else { Transport::Plain };
+            let mut client = ClientConnection::new(addr, peer_addr, transport, guard);
+            client.alt_svc = alt_svc.clone();
 
             tokio::spawn(async move {
                 let result = if let Some(acceptor) = tls_acceptor {
@@ -321,7 +338,7 @@ impl Server {
             .serve_connection(
                 io,
                 service_fn(move |req| {
-                    Arc::clone(&server).handle_request(req, client.clone(), false)
+                    Arc::clone(&server).serve(req, client.clone())
                 }),
             )
             .with_upgrades();
@@ -405,7 +422,7 @@ impl Server {
             .serve_connection(
                 io,
                 service_fn(move |req| {
-                    Arc::clone(&server).handle_request(req, client.clone(), true)
+                    Arc::clone(&server).serve(req, client.clone())
                 }),
             )
             .with_upgrades();
@@ -453,186 +470,172 @@ impl Server {
         };
         let connection = builder.serve_connection(
             io,
-            service_fn(move |req| Arc::clone(&server).handle_request(req, client.clone(), true)),
+            service_fn(move |req| Arc::clone(&server).serve(req, client.clone())),
         );
         drive(connection, stop, |c| c.graceful_shutdown()).await?;
 
         Ok(())
     }
 
-    /// Handle a single HTTP request (streaming)
-    async fn handle_request(
+    async fn serve(
         self: Arc<Self>,
-        mut request: Request<Incoming>,
+        request: Request<Incoming>,
         client: ClientConnection,
-        is_tls: bool,
     ) -> Result<Response<Body>, Infallible> {
+        Ok(self.handle_request(request, &client).await)
+    }
+
+    /// Handle one request of any HTTP version. Bodies are streamed.
+    pub(crate) async fn handle_request<B>(
+        &self,
+        mut request: Request<B>,
+        client: &ClientConnection,
+    ) -> Response<Body>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + Sync + Unpin + 'static,
+        B::Error: Into<BoxError>,
+    {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
         *client.last_request.lock() = Instant::now();
 
+        let mut route = None;
+        let mut response = match self.route_request(&mut request, client) {
+            Ok(found) => {
+                let found = route.insert(found);
+                let method = request.method().clone();
+                let response = self.serve_route(request, found, client).await;
+                if found.minify.as_ref().is_some_and(|m| m.html) {
+                    minify_html_response(&method, response).await
+                } else {
+                    response
+                }
+            }
+            Err(response) => *response,
+        };
+
+        // A header rule for Alt-Svc takes precedence.
+        if let Some(alt_svc) = &client.alt_svc
+            && response.status() != StatusCode::SWITCHING_PROTOCOLS
+            && !route.is_some_and(|r| r.response_headers.unsets(&header::ALT_SVC)) {
+                response.headers_mut().entry(header::ALT_SVC).or_insert_with(|| alt_svc.clone());
+            }
+        response
+    }
+
+    /// Find the route of a request and check that the client may use it. Otherwise, returns
+    /// the response to send.
+    fn route_request<B>(
+        &self,
+        request: &mut Request<B>,
+        client: &ClientConnection,
+    ) -> Result<Arc<MatchResult>, Box<Response<Body>>> {
+        let reject = |status, message: &str| Box::new(boxed(error_response(status, message)));
+
         // SECURITY: everything below must see the same path that is authorised.
-        match crate::request_path::normalize_uri(request.uri()) {
+        match normalize_uri(request.uri()) {
             Ok(uri) => *request.uri_mut() = uri,
             Err(e) => {
                 debug!("Rejected path {:?}: {}", request.uri().path(), e);
-                let resp = error_response(StatusCode::BAD_REQUEST, &e.to_string());
-                return Ok(resp.map(|body| body.map_err(|e| match e {}).boxed()));
+                return Err(reject(StatusCode::BAD_REQUEST, &e.to_string()));
             }
         }
-
-        let host = match request_host(request.uri(), request.headers()) {
-            Ok(host) => host,
-            Err(e) => {
-                let resp = error_response(StatusCode::BAD_REQUEST, &e.to_string());
-                return Ok(resp.map(|body| body.map_err(|e| match e {}).boxed()));
-            }
-        };
-
+        let host = request_host(request.uri(), request.headers())
+            .map_err(|e| reject(StatusCode::BAD_REQUEST, &e.to_string()))?;
         let path = request.uri().path();
 
         if let Some(acme_manager) = &self.acme_manager
             && let Some(body) = acme_manager.challenge_response(path) {
-                let response = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "text/plain")
-                    .body(full_body(body))
-                    .unwrap();
-                return Ok(response);
+                let mut response = Response::new(full_body(body));
+                let plain = HeaderValue::from_static("text/plain");
+                response.headers_mut().insert(header::CONTENT_TYPE, plain);
+                return Err(Box::new(response));
             }
 
-        trace!(
-            "Request: {} {} {} from {}",
-            request.method(),
-            host,
-            path,
-            client.peer
-        );
+        trace!("Request: {} {} {} from {}", request.method(), host, path, client.peer);
 
-        // Route the request
-        let result = match self.router.route(client.listener, host, path) {
-            Some(r) => r,
-            None => {
-                debug!("No route for {} {}", host, path);
-                let resp = error_response(StatusCode::NOT_FOUND, "Not Found");
-                return Ok(resp.map(|body| body.map_err(|e| match e {}).boxed()));
-            }
+        let Some(route) = self.router.route(client.listener, host, path) else {
+            debug!("No route for {} {}", host, path);
+            return Err(reject(StatusCode::NOT_FOUND, "Not Found"));
         };
 
-        if let Some(auth) = &result.auth {
+        if let Some(auth) = &route.auth {
             if !is_basic_auth_authorized(request.headers(), auth) {
                 debug!("Basic auth failed for {} {}", host, path);
-                let resp = basic_auth_challenge_response(&auth.realm);
-                return Ok(resp.map(|body| body.map_err(|e| match e {}).boxed()));
+                return Err(Box::new(boxed(basic_auth_challenge_response(&auth.realm))));
             }
-
             request.headers_mut().remove(header::AUTHORIZATION);
         }
+        Ok(route)
+    }
 
-        // Execute the action
-        let client_scheme = if is_tls { "https" } else { "http" };
-        let method = request.method().clone();
-        let mut response = match self
-            .execute_action(request, &result, &client, client_scheme)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("Request error: {}", e);
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                // Details stay in the log; they can name internal hosts.
-                let status = e.status_code();
-                let resp = error_response(status, status.canonical_reason().unwrap_or("Error"));
-                resp.map(|body| body.map_err(|e| match e {}).boxed())
+    async fn serve_route<B>(
+        &self,
+        request: Request<B>,
+        route: &MatchResult,
+        client: &ClientConnection,
+    ) -> Response<Body>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + Sync + Unpin + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let mut response = match &route.target {
+            Target::Redirect { url, status } => boxed(redirect_response(*status, url)),
+            Target::Status => boxed(status_response()),
+            Target::Files(config) => match serve_static(&request, config).await {
+                Ok(response) => response,
+                Err(e) => return e.response(),
+            },
+            Target::Proxy { upstream, preserve_host } => {
+                let result = self.forward(request, route, upstream.as_ref(), *preserve_host, client);
+                return result.await.unwrap_or_else(|e| {
+                    warn!("Request error: {}", e);
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    // Details stay in the log; they can name internal hosts.
+                    let status = e.status_code();
+                    boxed(error_response(status, status.canonical_reason().unwrap_or("Error")))
+                });
             }
         };
+        route.response_headers.apply_to_response(response.headers_mut());
+        apply_expires(&mut response, route.expires);
+        response
+    }
 
-        if result.minify.as_ref().map(|m| m.html).unwrap_or(false) {
-            response = minify_html_response(&method, response).await;
+    async fn forward<B>(
+        &self,
+        request: Request<B>,
+        route: &MatchResult,
+        upstream: Option<&Upstream>,
+        preserve_host: bool,
+        client: &ClientConnection,
+    ) -> Result<Response<Body>, ProxyError>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + Sync + Unpin + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let proxy_route = ProxyRoute {
+            upstream: upstream.ok_or_else(|| ProxyError::InvalidUpstream(route.matched_path.clone()))?,
+            preserve_host,
+            proxy_headers: &route.request_headers,
+            response_headers: &route.response_headers,
+            client_ip: client.peer.ip(),
+            client_scheme: if client.transport == Transport::Plain { "http" } else { "https" },
+        };
+
+        // Only HTTP/1.1 can switch protocols.
+        if client.transport != Transport::Quic && is_websocket_upgrade(&request) {
+            return self.proxy_websocket(request, proxy_route, client).await;
         }
 
+        let mut response = self.proxy.proxy(request, proxy_route).await?;
+        apply_expires(&mut response, route.expires);
         Ok(response)
     }
 
-    /// Execute a route action (streaming)
-    async fn execute_action(
-        &self,
-        request: Request<Incoming>,
-        route: &MatchResult,
-        client: &ClientConnection,
-        client_scheme: &str,
-    ) -> Result<Response<Body>, ProxyError> {
-        match &route.action {
-            RouteAction::Redirect { url, status } => {
-                // Apply header rules to redirect response
-                let mut response = redirect_response(*status, url);
-                let merged_headers = self.global_headers.merge_with(&route.headers);
-                apply_response_headers(&mut response, &merged_headers);
-                apply_expires(&mut response, route.expires);
-                Ok(response.map(|body| body.map_err(|e| match e {}).boxed()))
-            }
-
-            RouteAction::Status => {
-                let mut response = status_response();
-                let merged_headers = self.global_headers.merge_with(&route.headers);
-                apply_response_headers(&mut response, &merged_headers);
-                apply_expires(&mut response, route.expires);
-                Ok(response.map(|body| body.map_err(|e| match e {}).boxed()))
-            }
-
-            RouteAction::StaticFiles {
-                dir,
-                index,
-                send_gzip,
-                dirlisting,
-            } => {
-                let config = StaticFileConfig {
-                    root: dir.clone(),
-                    index: index.clone(),
-                    send_gzip: *send_gzip,
-                    dirlisting: *dirlisting,
-                    prefix: route.matched_path.clone(),
-                };
-
-                match serve_static(&request, &config).await {
-                    Ok(mut response) => {
-                        let merged_headers = self.global_headers.merge_with(&route.headers);
-                        apply_response_headers(&mut response, &merged_headers);
-                        apply_expires(&mut response, route.expires);
-                        Ok(response)
-                    }
-                    Err(e) => Ok(e.response()),
-                }
-            }
-
-            RouteAction::Proxy {
-                upstream,
-                preserve_host,
-            } => {
-                let response_headers = self.global_headers.merge_with(&route.headers);
-                let proxy_route = ProxyRoute {
-                    upstream,
-                    preserve_host: *preserve_host,
-                    proxy_headers: &route.proxy_headers,
-                    response_headers: &response_headers,
-                    client_ip: client.peer.ip(),
-                    client_scheme,
-                };
-
-                if is_websocket_upgrade(&request) {
-                    return self.proxy_websocket(request, proxy_route, client).await;
-                }
-
-                let mut response = self.proxy.proxy(request, proxy_route).await?;
-                apply_expires(&mut response, route.expires);
-                Ok(response.map(|body| body.map_err(BoxError::from).boxed()))
-            }
-        }
-    }
-
     /// Forward a WebSocket handshake and, if it succeeds, tunnel the connection
-    async fn proxy_websocket(
+    async fn proxy_websocket<B>(
         &self,
-        mut request: Request<Incoming>,
+        mut request: Request<B>,
         route: ProxyRoute<'_>,
         client: &ClientConnection,
     ) -> Result<Response<Body>, ProxyError> {
@@ -640,7 +643,7 @@ impl Server {
         let on_upgrade = hyper::upgrade::on(&mut request);
         let (parts, _) = request.into_parts();
 
-        let (mut headers, mut upstream) = match self.proxy.proxy_websocket(&parts, route).await? {
+        let (mut headers, mut upstream) = match self.proxy.proxy_websocket(parts, route).await? {
             WebSocketUpgradeResult::Upgraded { headers, upstream } => (headers, upstream),
             WebSocketUpgradeResult::Rejected(response) => {
                 debug!("{} rejected WebSocket: {}", route.upstream, response.status());

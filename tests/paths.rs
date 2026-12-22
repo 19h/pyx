@@ -204,7 +204,7 @@ proptest! {
                 proxy_headers: HeaderRules::default(), auth: None, expires: None, minify: None,
             }).collect(),
         };
-        let got = pyx::routing::RouteMatcher::new(&host).match_path(&path).map(|m| m.matched_path);
+        let got = pyx::routing::RouteMatcher::new(&host).match_path(&path).map(|m| m.matched_path.clone());
         prop_assert_eq!(got.as_ref(), model(&routes, &path));
     }
 }

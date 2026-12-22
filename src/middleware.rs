@@ -78,126 +78,117 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-/// Apply header rules to a response
-pub fn apply_response_headers<B>(response: &mut Response<B>, rules: &HeaderRules) {
-    let headers = response.headers_mut();
+/// Header rules with parsed names and values, for use on every request.
+/// Rules with an invalid name or value are left out.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledHeaders {
+    unset: Vec<HeaderName>,
+    /// The first rule for a name wins
+    set_if_empty: Vec<(HeaderName, HeaderValue)>,
+    merge: Vec<(HeaderName, HeaderValue)>,
+    set: Vec<(HeaderName, HeaderValue)>,
+}
 
-    // First, apply unsets
-    for name in &rules.unset {
-        if let Ok(header_name) = HeaderName::from_str(name) {
-            headers.remove(&header_name);
+impl From<&HeaderRules> for CompiledHeaders {
+    fn from(rules: &HeaderRules) -> Self {
+        fn parse((name, value): &(String, String)) -> Option<(HeaderName, HeaderValue)> {
+            Some((HeaderName::from_str(name).ok()?, HeaderValue::from_str(value).ok()?))
         }
-    }
-
-    // Apply set-if-empty. Rules of narrower scopes come later and win.
-    for (name, value) in rules.set_if_empty.iter().rev() {
-        if let (Ok(header_name), Ok(header_value)) =
-            (HeaderName::from_str(name), HeaderValue::from_str(value))
-            && !headers.contains_key(&header_name) {
-                headers.insert(header_name, header_value);
-            }
-    }
-
-    // Apply merges (append to existing)
-    for (name, value) in &rules.merge {
-        if let (Ok(header_name), Ok(header_value)) =
-            (HeaderName::from_str(name), HeaderValue::from_str(value))
-        {
-            // Set-Cookie should use append, not comma merge
-            if name.eq_ignore_ascii_case("set-cookie") {
-                headers.append(header_name, header_value);
-            } else if let Some(existing) = headers.get(&header_name) {
-                // Merge: append with comma separator for most headers
-                let separator = ", ";
-                let existing_str = existing.to_str().unwrap_or("");
-
-                // Check if value is already present in existing header (idempotent merge)
-                // This prevents duplication in proxy loop scenarios
-                // Handle both exact match and substring match with proper boundaries
-                if existing_str == value {
-                    // Exact match - value is already the entire header
-                    continue;
-                }
-
-                // Check if value appears as a complete segment (with comma boundaries)
-                // For "public, max-age=3600", check boundaries: start, ", {value}", or "{value}, "
-                let value_with_leading = format!(", {}", value);
-                let value_with_trailing = format!("{}, ", value);
-                if existing_str.starts_with(&format!("{}, ", value))
-                    || existing_str.ends_with(&value_with_leading)
-                    || existing_str.contains(&value_with_trailing)
-                {
-                    // Value already present as a complete segment
-                    continue;
-                }
-
-                let merged = format!("{}{}{}", existing_str, separator, value);
-
-                // Limit header value length to prevent unbounded growth
-                const MAX_HEADER_VALUE_LENGTH: usize = 8192;
-                if merged.len() > MAX_HEADER_VALUE_LENGTH {
-                    // Silently truncate or skip - don't allow unbounded growth
-                    continue;
-                }
-
-                if let Ok(merged_value) = HeaderValue::from_str(&merged) {
-                    headers.insert(header_name, merged_value);
-                }
-            } else {
-                // Check initial value length too
-                if value.len() > 8192 {
-                    continue;
-                }
-                headers.insert(header_name, header_value);
+        let mut set_if_empty: Vec<(HeaderName, HeaderValue)> = Vec::new();
+        // Rules of narrower scopes come later and win.
+        for rule in rules.set_if_empty.iter().rev().filter_map(parse) {
+            if !set_if_empty.iter().any(|(name, _)| *name == rule.0) {
+                set_if_empty.push(rule);
             }
         }
-    }
-
-    // Apply sets (override everything)
-    for (name, value) in &rules.set {
-        if let (Ok(header_name), Ok(header_value)) =
-            (HeaderName::from_str(name), HeaderValue::from_str(value))
-        {
-            headers.insert(header_name, header_value);
+        Self {
+            unset: rules.unset.iter().filter_map(|name| HeaderName::from_str(name).ok()).collect(),
+            set_if_empty,
+            merge: rules.merge.iter().filter_map(parse).collect(),
+            set: rules.set.iter().filter_map(parse).collect(),
         }
     }
 }
 
+impl CompiledHeaders {
+    /// Whether a rule removes this header
+    pub fn unsets(&self, name: &HeaderName) -> bool {
+        self.unset.contains(name)
+    }
+
+    fn unset_and_fill(&self, headers: &mut HeaderMap) {
+        for name in &self.unset {
+            headers.remove(name);
+        }
+        for (name, value) in &self.set_if_empty {
+            if !headers.contains_key(name) {
+                headers.insert(name.clone(), value.clone());
+            }
+        }
+    }
+
+    /// Change the headers of a response. Merges join values with commas.
+    pub fn apply_to_response(&self, headers: &mut HeaderMap) {
+        self.unset_and_fill(headers);
+        for (name, value) in &self.merge {
+            // Set-Cookie should use append, not comma merge
+            if *name == header::SET_COOKIE {
+                headers.append(name.clone(), value.clone());
+                continue;
+            }
+            let merged = match headers.get(name) {
+                Some(existing) => merge_values(existing, value),
+                None => Some(value.clone()),
+            };
+            // Longer values are left out to prevent unbounded growth
+            if let Some(merged) = merged.filter(|v| v.len() <= MAX_MERGED_LENGTH) {
+                headers.insert(name.clone(), merged);
+            }
+        }
+        // Sets override everything
+        for (name, value) in &self.set {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+
+    /// Change the headers of a request to an upstream. Merges add header lines.
+    pub fn apply_to_request(&self, headers: &mut HeaderMap) {
+        self.unset_and_fill(headers);
+        for (name, value) in &self.set {
+            headers.insert(name.clone(), value.clone());
+        }
+        // Last, so that they add to the values just set
+        for (name, value) in &self.merge {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+}
+
+const MAX_MERGED_LENGTH: usize = 8192;
+
+/// Add `value` to a comma-separated list. None if it is already there, as in a proxy loop.
+fn merge_values(existing: &HeaderValue, value: &HeaderValue) -> Option<HeaderValue> {
+    let (existing, value) = (existing.to_str().unwrap_or(""), value.as_bytes());
+    let existing = existing.as_bytes();
+    let with_leading = [b", ", value].concat();
+    let with_trailing = [value, b", "].concat();
+    let present = existing == value
+        || existing.ends_with(&with_leading)
+        || existing.windows(with_trailing.len()).any(|w| w == with_trailing);
+    if present {
+        return None;
+    }
+    HeaderValue::from_bytes(&[existing, &with_leading].concat()).ok()
+}
+
+/// Apply header rules to a response
+pub fn apply_response_headers<B>(response: &mut Response<B>, rules: &HeaderRules) {
+    CompiledHeaders::from(rules).apply_to_response(response.headers_mut());
+}
+
 /// Apply header rules to a request (for proxy headers)
 pub fn apply_request_headers(headers: &mut HeaderMap, rules: &HeaderRules) {
-    // Apply unsets
-    for name in &rules.unset {
-        if let Ok(header_name) = HeaderName::from_str(name) {
-            headers.remove(&header_name);
-        }
-    }
-
-    // Apply set-if-empty. Rules of narrower scopes come later and win.
-    for (name, value) in rules.set_if_empty.iter().rev() {
-        if let (Ok(header_name), Ok(header_value)) =
-            (HeaderName::from_str(name), HeaderValue::from_str(value))
-            && !headers.contains_key(&header_name) {
-                headers.insert(header_name, header_value);
-            }
-    }
-
-    // Apply sets
-    for (name, value) in &rules.set {
-        if let (Ok(header_name), Ok(header_value)) =
-            (HeaderName::from_str(name), HeaderValue::from_str(value))
-        {
-            headers.insert(header_name, header_value);
-        }
-    }
-
-    // Apply merges last, so that they add to the values just set
-    for (name, value) in &rules.merge {
-        if let (Ok(header_name), Ok(header_value)) =
-            (HeaderName::from_str(name), HeaderValue::from_str(value))
-        {
-            headers.append(header_name, header_value);
-        }
-    }
+    CompiledHeaders::from(rules).apply_to_request(headers);
 }
 
 /// Standard security headers

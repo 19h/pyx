@@ -7,20 +7,21 @@
 //! - Timeout handling
 //! - Streaming body support
 
-use crate::config::HeaderRules;
-use crate::middleware::{apply_request_headers, apply_response_headers};
+use crate::middleware::CompiledHeaders;
 use crate::request_path::{MatchKey, is_unambiguous};
 use crate::{Body, BoxError, full_body};
 use bytes::{Bytes, BytesMut};
+use http::uri::{Authority, Scheme};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
-use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::body::{Body as _, Frame, Incoming, SizeHint};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use parking_lot::Mutex;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -71,7 +72,16 @@ type UpstreamClient = Client<HttpsConnector<HttpConnector>, Body>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn build_client(http2: bool) -> UpstreamClient {
+/// Idle connections kept for each upstream. More simultaneous requests than this reconnect.
+const MAX_IDLE: usize = 1024;
+
+/// An HTTP/2 client shares one connection per upstream, so busy upstreams use several clients.
+const HTTP2_CLIENTS: usize = 8;
+
+/// Number of simultaneous requests to an upstream from which another client is used
+const REQUESTS_PER_CLIENT: usize = 32;
+
+fn build_connector(http2: bool) -> HttpsConnector<HttpConnector> {
     let mut tcp = HttpConnector::new();
     tcp.enforce_http(false);
     tcp.set_nodelay(true);
@@ -89,25 +99,35 @@ fn build_client(http2: bool) -> UpstreamClient {
         .with_tls_config(tls)
         .https_or_http()
         .enable_http1();
-    let connector = if http2 {
+    if http2 {
         https.enable_http2().wrap_connector(tcp)
     } else {
         https.wrap_connector(tcp)
-    };
+    }
+}
 
+fn build_client(connector: HttpsConnector<HttpConnector>) -> UpstreamClient {
     // The client only repeats a request if none of it was sent, so a POST is never doubled.
     Client::builder(TokioExecutor::new())
         .timer(TokioTimer::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(64)
+        .pool_max_idle_per_host(MAX_IDLE)
         .build(connector)
 }
 
-/// Request body that records when data last moved
+/// State of an upload, shared with the task that waits for the response
+struct Upload {
+    /// When data last moved
+    last_activity: Instant,
+    /// Why the client's body could not be read
+    error: Option<String>,
+}
+
+/// Request body that keeps [`Upload`] up to date
 struct TrackedBody {
     inner: Body,
-    last_activity: Arc<Mutex<Instant>>,
+    upload: Arc<Mutex<Upload>>,
 }
 
 impl hyper::body::Body for TrackedBody {
@@ -119,8 +139,12 @@ impl hyper::body::Body for TrackedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        if polled.is_ready() {
-            *self.last_activity.lock() = Instant::now();
+        if let Poll::Ready(frame) = &polled {
+            let mut upload = self.upload.lock();
+            upload.last_activity = Instant::now();
+            if let Some(Err(e)) = frame {
+                upload.error = Some(e.to_string());
+            }
         }
         polled
     }
@@ -134,23 +158,155 @@ impl hyper::body::Body for TrackedBody {
     }
 }
 
+/// Response body that keeps its request counted until it has been sent
+struct ResponseBody {
+    inner: Incoming,
+    _active: ActiveRequest,
+}
+
+impl hyper::body::Body for ResponseBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.inner).poll_frame(cx).map_err(BoxError::from)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// A server to forward requests to, parsed from a URL
+#[derive(Debug)]
+pub struct Upstream {
+    url: String,
+    scheme: Scheme,
+    authority: Authority,
+    /// Value for the Host header
+    host: HeaderValue,
+    /// Path without a final slash
+    base: String,
+    base_key: MatchKey<'static>,
+    active: Arc<AtomicUsize>,
+    /// Counts requests, to take turns between clients
+    turn: AtomicUsize,
+}
+
+/// Counts as a request in progress until dropped
+struct ActiveRequest(Arc<AtomicUsize>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Upstream {
+    pub fn parse(url: &str) -> Result<Self, ProxyError> {
+        let invalid = |reason: &str| ProxyError::InvalidUpstream(format!("{url:?}: {reason}"));
+        let uri: Uri = url.parse().map_err(|e| invalid(&format!("{e}")))?;
+        let scheme = uri.scheme().cloned().unwrap_or(Scheme::HTTP);
+        // Only allow http/https schemes to prevent SSRF via file://, etc.
+        if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
+            return Err(invalid("only http and https are supported"));
+        }
+        let authority = uri.authority().cloned().ok_or_else(|| invalid("no host"))?;
+        if authority.host().is_empty() {
+            return Err(invalid("no host"));
+        }
+        let default_port = if scheme == Scheme::HTTPS { 443 } else { 80 };
+        let host = match authority.port_u16() {
+            Some(port) if port != default_port => format!("{}:{}", authority.host(), port),
+            _ => authority.host().to_string(),
+        };
+        let base = uri.path().trim_end_matches('/').to_string();
+        Ok(Self {
+            url: url.to_string(),
+            host: HeaderValue::from_str(&host).map_err(|_| invalid("invalid host"))?,
+            base_key: MatchKey::new(&base).into_owned(),
+            scheme,
+            authority,
+            base,
+            active: Arc::default(),
+            turn: AtomicUsize::new(0),
+        })
+    }
+
+    /// The URI to request for a client's request target
+    fn uri(&self, target: &Uri) -> Result<Uri, ProxyError> {
+        let path = target.path();
+        if !path.starts_with('/') {
+            // "*" would become part of the host name
+            return Err(ProxyError::Request("Invalid request target".to_string()));
+        }
+        if !is_unambiguous(path) {
+            return Err(ProxyError::Request("Ambiguous path".to_string()));
+        }
+        // The upstream's path comes first, unless the request already includes it.
+        // Compared decoded, since the same path can be spelled in several ways.
+        let includes_base =
+            self.base.is_empty() || self.base_key.covers(&MatchKey::new(path));
+        let path_and_query = match target.path_and_query() {
+            Some(same) if includes_base => same.clone(),
+            Some(rest) => format!("{}{}", self.base, rest)
+                .parse()
+                .map_err(|e| ProxyError::Request(format!("Invalid request target: {e}")))?,
+            None => return Err(ProxyError::Request("Invalid request target".to_string())),
+        };
+        let mut parts = http::uri::Parts::default();
+        parts.scheme = Some(self.scheme.clone());
+        parts.authority = Some(self.authority.clone());
+        parts.path_and_query = Some(path_and_query);
+        Uri::from_parts(parts).map_err(|e| ProxyError::Request(e.to_string()))
+    }
+
+    fn begin(&self) -> ActiveRequest {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        ActiveRequest(Arc::clone(&self.active))
+    }
+
+    /// Which of `count` clients to use: only the first unless there are many requests.
+    fn choose_client(&self, count: usize) -> usize {
+        if self.scheme != Scheme::HTTPS {
+            // Never HTTP/2, so requests do not share connections anyway
+            return 0;
+        }
+        let wanted = self.active.load(Ordering::Relaxed).div_ceil(REQUESTS_PER_CLIENT);
+        self.turn.fetch_add(1, Ordering::Relaxed) % wanted.clamp(1, count)
+    }
+}
+
+impl std::fmt::Display for Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.url)
+    }
+}
+
 /// How to forward a request
 #[derive(Debug, Clone, Copy)]
 pub struct ProxyRoute<'a> {
-    pub upstream: &'a str,
+    pub upstream: &'a Upstream,
     pub preserve_host: bool,
     /// Rules for the request to the upstream
-    pub proxy_headers: &'a HeaderRules,
+    pub proxy_headers: &'a CompiledHeaders,
     /// Rules for the response to the client
-    pub response_headers: &'a HeaderRules,
+    pub response_headers: &'a CompiledHeaders,
     pub client_ip: std::net::IpAddr,
-    pub client_scheme: &'a str,
+    pub client_scheme: &'static str,
 }
 
 /// Reverse proxy handler
 pub struct ReverseProxy {
-    /// Uses HTTP/2 where the upstream offers it
-    client: UpstreamClient,
+    /// Use HTTP/2 where the upstream offers it
+    clients: Vec<UpstreamClient>,
     /// For WebSocket, which needs HTTP/1.1, and for `preserve-host`: in HTTP/2 the client's
     /// host would contradict `:authority`
     http1_client: UpstreamClient,
@@ -160,9 +316,10 @@ pub struct ReverseProxy {
 impl ReverseProxy {
     /// Create a new reverse proxy
     pub fn new(config: ProxyConfig) -> Arc<Self> {
+        let connector = build_connector(true);
         Arc::new(Self {
-            client: build_client(true),
-            http1_client: build_client(false),
+            clients: (0..HTTP2_CLIENTS).map(|_| build_client(connector.clone())).collect(),
+            http1_client: build_client(build_connector(false)),
             config,
         })
     }
@@ -172,7 +329,7 @@ impl ReverseProxy {
         &self,
         request: Request<B>,
         route: ProxyRoute<'_>,
-    ) -> Result<Response<Incoming>, ProxyError>
+    ) -> Result<Response<Body>, ProxyError>
     where
         B: hyper::body::Body<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: Into<BoxError>,
@@ -189,11 +346,12 @@ impl ReverseProxy {
             None => full_body(collect_body(body, limit, self.config.io_timeout).await?),
         };
 
-        let request = self.upstream_request(&parts, body, route, false)?;
+        let request = self.upstream_request(parts, body, route, false)?;
+        let active = route.upstream.begin();
         let client = if route.preserve_host {
             &self.http1_client
         } else {
-            &self.client
+            &self.clients[route.upstream.choose_client(self.clients.len())]
         };
         let mut response = self.send(client, request).await?;
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -202,14 +360,14 @@ impl ReverseProxy {
 
         *response.version_mut() = Version::HTTP_11;
         remove_hop_headers(response.headers_mut());
-        apply_response_headers(&mut response, route.response_headers);
-        Ok(response)
+        route.response_headers.apply_to_response(response.headers_mut());
+        Ok(response.map(|inner| ResponseBody { inner, _active: active }.boxed()))
     }
 
     /// Forward a WebSocket handshake
     pub async fn proxy_websocket(
         &self,
-        request: &http::request::Parts,
+        request: http::request::Parts,
         route: ProxyRoute<'_>,
     ) -> Result<WebSocketUpgradeResult, ProxyError> {
         let request = self.upstream_request(request, full_body(Bytes::new()), route, true)?;
@@ -227,32 +385,25 @@ impl ReverseProxy {
             })
         } else {
             remove_hop_headers(response.headers_mut());
-            apply_response_headers(&mut response, route.response_headers);
+            route.response_headers.apply_to_response(response.headers_mut());
             Ok(WebSocketUpgradeResult::Rejected(response))
         }
     }
 
     fn upstream_request(
         &self,
-        client_request: &http::request::Parts,
+        client_request: http::request::Parts,
         body: Body,
         route: ProxyRoute<'_>,
         websocket: bool,
     ) -> Result<Request<Body>, ProxyError> {
-        let uri: Uri = parse_upstream_url(route.upstream, &client_request.uri)?
-            .parse()
-            .map_err(|e| ProxyError::InvalidUpstream(format!("{}", e)))?;
-        let headers = build_upstream_headers(
-            &client_request.headers,
-            &client_request.uri,
-            &uri,
-            route,
-            websocket,
-        )?;
+        let uri = route.upstream.uri(&client_request.uri)?;
+        let headers =
+            build_upstream_headers(client_request.headers, &client_request.uri, route, websocket)?;
 
         // The client sends only the path of the URI in the request line.
         let mut request = Request::new(body);
-        *request.method_mut() = client_request.method.clone();
+        *request.method_mut() = client_request.method;
         *request.uri_mut() = uri;
         *request.headers_mut() = headers;
         Ok(request)
@@ -265,27 +416,34 @@ impl ReverseProxy {
         client: &UpstreamClient,
         request: Request<Body>,
     ) -> Result<Response<Incoming>, ProxyError> {
-        let last_activity = Arc::new(Mutex::new(Instant::now()));
-        let request = request.map(|inner| {
-            BodyExt::boxed(TrackedBody {
-                inner,
-                last_activity: Arc::clone(&last_activity),
-            })
-        });
+        let failed = |e| {
+            // {:#} includes the causes
+            ProxyError::Upstream(format!("{:#}", anyhow::Error::from(e)))
+        };
+        if request.body().is_end_stream() {
+            return tokio::time::timeout(self.config.io_timeout, client.request(request))
+                .await
+                .map_err(|_| ProxyError::Timeout)?
+                .map_err(failed);
+        }
 
+        let upload = Arc::new(Mutex::new(Upload { last_activity: Instant::now(), error: None }));
+        let request = request.map(|inner| {
+            BodyExt::boxed(TrackedBody { inner, upload: Arc::clone(&upload) })
+        });
         let response = client.request(request);
         tokio::pin!(response);
         loop {
-            let deadline = *last_activity.lock() + self.config.io_timeout;
+            let deadline = upload.lock().last_activity + self.config.io_timeout;
             tokio::select! {
                 result = &mut response => {
-                    return result.map_err(|e| {
-                        // {:#} includes the causes
-                        ProxyError::Upstream(format!("{:#}", anyhow::Error::from(e)))
+                    return result.map_err(|e| match upload.lock().error.take() {
+                        Some(error) => ProxyError::Body(error),
+                        None => failed(e),
                     });
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    if *last_activity.lock() + self.config.io_timeout <= Instant::now() {
+                    if upload.lock().last_activity + self.config.io_timeout <= Instant::now() {
                         return Err(ProxyError::Timeout);
                     }
                 }
@@ -349,59 +507,10 @@ where
     }
 }
 
-/// Parse upstream URL and combine with request path
+/// Combine an upstream URL with a request target
+#[cfg(any(test, fuzzing))]
 fn parse_upstream_url(upstream: &str, request_uri: &Uri) -> Result<String, ProxyError> {
-    // Parse the upstream URL
-    let upstream_uri: Uri = upstream
-        .parse()
-        .map_err(|e| ProxyError::InvalidUpstream(format!("Invalid upstream URL: {}", e)))?;
-
-    let scheme = upstream_uri.scheme_str().unwrap_or("http");
-
-    // Only allow http/https schemes to prevent SSRF via file://, etc.
-    if scheme != "http" && scheme != "https" {
-        return Err(ProxyError::InvalidUpstream(format!("Unsupported scheme: {}", scheme)));
-    }
-
-    let authority = upstream_uri
-        .authority()
-        .ok_or_else(|| ProxyError::InvalidUpstream("Missing authority in upstream URL".to_string()))?;
-
-    // Get the path from upstream URL
-    let upstream_path = upstream_uri.path();
-
-    // Get the request path
-    let request_path = request_uri.path();
-    if !request_path.starts_with('/') {
-        // "*" would become part of the host name
-        return Err(ProxyError::Request("Invalid request target".to_string()));
-    }
-
-    if !is_unambiguous(request_path) {
-        return Err(ProxyError::Request("Ambiguous path".to_string()));
-    }
-
-    // Combine paths intelligently
-    // If upstream ends with specific path (not just /), use that path
-    // Otherwise, append the request path
-    let base = upstream_path.trim_end_matches('/');
-    // Compared decoded, since the same path can be spelled in several ways
-    let final_path = if MatchKey::new(base).covers(&MatchKey::new(request_path)) {
-        // Upstream has no path, or the request path already includes it
-        request_path.to_string()
-    } else {
-        // Check if the upstream path should replace or be appended
-        // For paths like /api -> http://api:3000, we want to preserve /api/endpoint
-        format!("{}{}", base, request_path)
-    };
-
-    // Include query string
-    let query = request_uri
-        .query()
-        .map(|q| format!("?{}", q))
-        .unwrap_or_default();
-
-    Ok(format!("{}://{}{}{}", scheme, authority, final_path, query))
+    Ok(Upstream::parse(upstream)?.uri(request_uri)?.to_string())
 }
 
 #[cfg(fuzzing)]
@@ -504,24 +613,20 @@ fn validate_host_header(host: &str) -> Result<(), ProxyError> {
 /// SECURITY: everything the client controls, including the `Connection` list, is dealt
 /// with before trusted headers are added, so a client cannot remove or replace them.
 fn build_upstream_headers(
-    client_headers: &HeaderMap,
+    mut headers: HeaderMap,
     client_uri: &Uri,
-    upstream: &Uri,
     route: ProxyRoute<'_>,
     websocket: bool,
 ) -> Result<HeaderMap, ProxyError> {
-    let mut headers = client_headers.clone();
-
     // HTTP/2 and 3 carry the host in the URI, HTTP/1.1 in the Host header
-    let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    if let Some(host_header) = host_header {
+    let host_header = headers.get(header::HOST).filter(|h| h.to_str().is_ok());
+    if let Some(host_header) = host_header.and_then(|h| h.to_str().ok()) {
         validate_host_header(host_header)?;
     }
-    let original_host = client_uri
-        .authority()
-        .map(|a| a.as_str())
-        .or(host_header)
-        .map(str::to_string);
+    let original_host = match client_uri.authority() {
+        Some(authority) => HeaderValue::from_str(authority.as_str()).ok(),
+        None => host_header.cloned(),
+    };
 
     strip_forwarded_headers(&mut headers);
     if websocket {
@@ -533,25 +638,18 @@ fn build_upstream_headers(
     // pyx has already answered "Expect: 100-continue"
     headers.remove(header::EXPECT);
 
-    let upstream_host = if route.preserve_host {
-        original_host.clone()
-    } else {
-        let default_port = if upstream.scheme_str() == Some("https") { 443 } else { 80 };
-        upstream.host().map(|host| match upstream.port_u16() {
-            Some(port) if port != default_port => format!("{}:{}", host, port),
-            _ => host.to_string(),
-        })
-    };
-    if let Some(value) = upstream_host.and_then(|h| HeaderValue::from_str(&h).ok()) {
+    let upstream_host =
+        if route.preserve_host { original_host.clone() } else { Some(route.upstream.host.clone()) };
+    if let Some(value) = upstream_host {
         headers.insert(header::HOST, value);
     }
 
-    add_forwarded_headers(&mut headers, route.client_scheme, original_host.as_deref());
+    add_forwarded_headers(&mut headers, route.client_scheme, original_host);
     if let Ok(value) = HeaderValue::from_str(&route.client_ip.to_string()) {
-        headers.insert(HeaderName::from_static("x-forwarded-for"), value);
+        headers.insert(X_FORWARDED_FOR, value);
     }
 
-    apply_request_headers(&mut headers, route.proxy_headers);
+    route.proxy_headers.apply_to_request(&mut headers);
 
     // Message framing belongs to pyx, not to header rules.
     headers.remove(header::TRANSFER_ENCODING);
@@ -562,34 +660,31 @@ fn build_upstream_headers(
     Ok(headers)
 }
 
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
 /// Strip untrusted X-Forwarded-* headers from client
 fn strip_forwarded_headers(headers: &mut HeaderMap) {
-    headers.remove("x-forwarded-for");
-    headers.remove("x-forwarded-proto");
-    headers.remove("x-forwarded-host");
-    headers.remove("x-forwarded-port");
-    headers.remove("x-real-ip");
-    headers.remove("forwarded");
+    const UNTRUSTED: [HeaderName; 6] = [
+        X_FORWARDED_FOR,
+        X_FORWARDED_PROTO,
+        X_FORWARDED_HOST,
+        HeaderName::from_static("x-forwarded-port"),
+        HeaderName::from_static("x-real-ip"),
+        header::FORWARDED,
+    ];
+    for name in &UNTRUSTED {
+        headers.remove(name);
+    }
 }
 
-/// Add X-Forwarded-* headers
-fn add_forwarded_headers(headers: &mut HeaderMap, client_scheme: &str, original_host: Option<&str>) {
-    // X-Forwarded-Proto - use the actual client scheme from the connection layer
-    if let Ok(value) = HeaderValue::from_str(client_scheme) {
-        headers.insert(
-            HeaderName::from_static("x-forwarded-proto"),
-            value,
-        );
+/// Add X-Forwarded-* headers. The host is the one the client asked for.
+fn add_forwarded_headers(headers: &mut HeaderMap, scheme: &'static str, host: Option<HeaderValue>) {
+    headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static(scheme));
+    if let Some(value) = host {
+        headers.insert(X_FORWARDED_HOST, value);
     }
-
-    // X-Forwarded-Host from ORIGINAL client host (not the possibly-modified Host header)
-    if let Some(orig_host) = original_host
-        && let Ok(value) = HeaderValue::from_str(orig_host) {
-            headers.insert(
-                HeaderName::from_static("x-forwarded-host"),
-                value,
-            );
-        }
 }
 
 /// Remove hop-by-hop headers
@@ -604,31 +699,27 @@ fn remove_hop_headers_for_websocket(headers: &mut HeaderMap) {
 
 /// Internal implementation of hop-by-hop header removal
 fn remove_hop_headers_impl(headers: &mut HeaderMap, preserve_websocket: bool) {
-    // Standard hop-by-hop headers to remove
-    let mut hop_headers: Vec<&str> = vec![
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailers",
-        "transfer-encoding",
-        "http2-settings",
+    const HOP_HEADERS: [HeaderName; 12] = [
+        HeaderName::from_static("keep-alive"),
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        HeaderName::from_static("proxy-connection"),
+        header::TE,
+        HeaderName::from_static("trailers"),
+        header::TRANSFER_ENCODING,
+        HeaderName::from_static("http2-settings"),
         // Additional hop-by-hop headers
-        "alt-svc",
-        "age",
-        "proxy-features",
-        "proxy-instruction",
+        header::ALT_SVC,
+        header::AGE,
+        HeaderName::from_static("proxy-features"),
+        HeaderName::from_static("proxy-instruction"),
     ];
-
+    for name in &HOP_HEADERS {
+        headers.remove(name);
+    }
     // Only remove upgrade if we're not preserving WebSocket headers
     if !preserve_websocket {
-        hop_headers.push("upgrade");
-    }
-
-    // Remove standard hop-by-hop headers (connection handled separately below)
-    for header in &hop_headers {
-        headers.remove(*header);
+        headers.remove(header::UPGRADE);
     }
 
     // Handle Connection header value - remove headers it specifies (RFC 7230)
@@ -878,7 +969,7 @@ mod tests {
     #[test]
     fn test_add_forwarded_headers_http() {
         let mut headers = HeaderMap::new();
-        add_forwarded_headers(&mut headers, "http", Some("example.com"));
+        add_forwarded_headers(&mut headers, "http", Some(HeaderValue::from_static("example.com")));
 
         assert_eq!(headers.get("x-forwarded-proto").unwrap(), "http");
         assert_eq!(headers.get("x-forwarded-host").unwrap(), "example.com");
@@ -887,7 +978,7 @@ mod tests {
     #[test]
     fn test_add_forwarded_headers_https() {
         let mut headers = HeaderMap::new();
-        add_forwarded_headers(&mut headers, "https", Some("secure.example.com"));
+        add_forwarded_headers(&mut headers, "https", Some(HeaderValue::from_static("secure.example.com")));
 
         assert_eq!(headers.get("x-forwarded-proto").unwrap(), "https");
         assert_eq!(headers.get("x-forwarded-host").unwrap(), "secure.example.com");
@@ -902,7 +993,7 @@ mod tests {
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         headers.insert("x-forwarded-host", HeaderValue::from_static("original.example.com"));
 
-        add_forwarded_headers(&mut headers, "http", Some("example.com"));
+        add_forwarded_headers(&mut headers, "http", Some(HeaderValue::from_static("example.com")));
 
         // Should override with actual request values, not preserve client values
         assert_eq!(headers.get("x-forwarded-proto").unwrap(), "http");  // Actual proto

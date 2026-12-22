@@ -4,9 +4,8 @@ use http::{Request, Response};
 use http_body_util::BodyExt;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use pyx::config::HeaderRules;
-use pyx::middleware::default_security_headers;
-use pyx::proxy::{ProxyConfig, ProxyRoute, ReverseProxy};
+use pyx::middleware::{CompiledHeaders, default_security_headers};
+use pyx::proxy::{ProxyConfig, ProxyRoute, ReverseProxy, Upstream};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -15,7 +14,7 @@ fn proxy(c: &mut Criterion) {
     let mut group = c.benchmark_group("proxy");
     for size in [0, 10_000, 1_000_000] {
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
-        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = Upstream::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let body = bytes::Bytes::from(vec![b'x'; size]);
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -35,7 +34,8 @@ fn proxy(c: &mut Criterion) {
             io_timeout: Duration::from_secs(10),
             max_body_size: 1_000_000,
         });
-        let (proxy_headers, response_headers) = (HeaderRules::default(), default_security_headers());
+        let (proxy_headers, response_headers) = 
+            (CompiledHeaders::default(), CompiledHeaders::from(&default_security_headers()));
         group.throughput(Throughput::Elements(1));
         group.bench_function(BenchmarkId::new("get", size), |b| {
             b.to_async(&runtime).iter(|| async {

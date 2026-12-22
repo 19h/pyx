@@ -5,7 +5,12 @@
 //! longest-prefix-wins matching behavior.
 
 use http::HeaderMap;
-use crate::config::{HeaderRules, MinifyConfig, ResolvedBasicAuth, ResolvedHost, RouteAction};
+use crate::config::{
+    HeaderRules, MinifyConfig, ResolvedBasicAuth, ResolvedHost, ResolvedRoute, RouteAction,
+};
+use crate::middleware::CompiledHeaders;
+use crate::proxy::Upstream;
+use crate::server::static_files::StaticFileConfig;
 use crate::request_path::MatchKey;
 use ahash::AHashMap;
 use std::net::SocketAddr;
@@ -16,93 +21,121 @@ use tracing::trace;
 pub struct RouteMatcher {
     /// Routes sorted by specificity (longest first)
     routes: Vec<RouteEntry>,
-    /// Header rules for the host
-    host_headers: HeaderRules,
 }
 
 /// A single route entry
 struct RouteEntry {
-    /// Path pattern (may be prefix)
-    path: String,
-    /// Decoded form of `path`
-    key: MatchKey,
-    /// Action to take
-    action: RouteAction,
-    /// Header rules
-    headers: HeaderRules,
-    /// Proxy request headers
-    proxy_headers: HeaderRules,
-    /// Basic auth required by this route
-    auth: Option<ResolvedBasicAuth>,
-    /// Expires setting (None = not set, Some(None) = off, Some(Some(secs)) = max-age)
-    expires: Option<Option<u64>>,
-    /// Minify configuration
-    minify: Option<MinifyConfig>,
+    /// Decoded form of the path pattern
+    key: MatchKey<'static>,
+    result: Arc<MatchResult>,
 }
 
 impl RouteMatcher {
     /// Create a new route matcher from a resolved host
     pub fn new(host: &ResolvedHost) -> Self {
+        Self::with_global_headers(host, &HeaderRules::default())
+    }
+
+    fn with_global_headers(host: &ResolvedHost, global: &HeaderRules) -> Self {
         let mut routes: Vec<RouteEntry> = host
             .routes
             .iter()
-            .map(|r| RouteEntry {
-                path: r.path.clone(),
-                key: MatchKey::new(&r.path),
-                action: r.action.clone(),
-                headers: r.headers.clone(),
-                proxy_headers: r.proxy_headers.clone(),
-                auth: r.auth.clone(),
-                expires: r.expires,
-                minify: r.minify.clone(),
+            .map(|r| {
+                let headers = host.headers.merge_with(&r.headers);
+                RouteEntry {
+                    key: MatchKey::new(&r.path).into_owned(),
+                    result: Arc::new(MatchResult {
+                        target: Target::new(r),
+                        response_headers: CompiledHeaders::from(&global.merge_with(&headers)),
+                        request_headers: CompiledHeaders::from(&r.proxy_headers),
+                        action: r.action.clone(),
+                        headers,
+                        proxy_headers: r.proxy_headers.clone(),
+                        matched_path: r.path.clone(),
+                        auth: r.auth.clone(),
+                        expires: r.expires,
+                        minify: r.minify.clone(),
+                    }),
+                }
             })
             .collect();
 
         // Most specific first, for longest-prefix matching
         routes.sort_by_key(|r| std::cmp::Reverse(r.key.specificity()));
 
-        Self {
-            routes,
-            host_headers: host.headers.clone(),
-        }
+        Self { routes }
     }
 
     /// Match a normalised request path to a route.
     ///
     /// SECURITY: if decoding `%2F` would select a different route, the upstream might
     /// see a path other than the one authorised here, so nothing matches.
-    pub fn match_path(&self, path: &str) -> Option<MatchResult> {
+    pub fn match_path(&self, path: &str) -> Option<Arc<MatchResult>> {
         let key = MatchKey::new(path);
         let index = self.find(&key)?;
-        if self.find(&key.with_slashes_decoded()) != Some(index) {
+        if key.has_encoded_slash() && self.find(&key.with_slashes_decoded()) != Some(index) {
             return None;
         }
-        let route = &self.routes[index];
-        Some(MatchResult {
-            action: route.action.clone(),
-            headers: self.host_headers.merge_with(&route.headers),
-            proxy_headers: route.proxy_headers.clone(),
-            matched_path: route.path.clone(),
-            auth: route.auth.clone(),
-            expires: route.expires,
-            minify: route.minify.clone(),
-        })
+        Some(Arc::clone(&self.routes[index].result))
     }
 
-    fn find(&self, path: &MatchKey) -> Option<usize> {
+    fn find(&self, path: &MatchKey<'_>) -> Option<usize> {
         self.routes.iter().position(|r| r.key.covers(path))
     }
 }
 
+/// What a route does, prepared for serving requests
+#[derive(Debug)]
+pub enum Target {
+    Redirect { url: String, status: u16 },
+    Status,
+    Files(StaticFileConfig),
+    Proxy {
+        /// None if the URL is invalid, which the configuration check rules out
+        upstream: Option<Upstream>,
+        preserve_host: bool,
+    },
+}
+
+impl Target {
+    fn new(route: &ResolvedRoute) -> Self {
+        match &route.action {
+            RouteAction::Redirect { url, status } => {
+                Self::Redirect { url: url.clone(), status: *status }
+            }
+            RouteAction::Status => Self::Status,
+            RouteAction::StaticFiles { dir, index, send_gzip, dirlisting } => {
+                Self::Files(StaticFileConfig {
+                    root: dir.clone(),
+                    index: index.clone(),
+                    send_gzip: *send_gzip,
+                    dirlisting: *dirlisting,
+                    prefix: route.path.clone(),
+                })
+            }
+            RouteAction::Proxy { upstream, preserve_host } => Self::Proxy {
+                upstream: Upstream::parse(upstream).ok(),
+                preserve_host: *preserve_host,
+            },
+        }
+    }
+}
+
 /// Result of a route match
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MatchResult {
     /// Action to take
     pub action: RouteAction,
-    /// Headers to apply to response
+    /// The same, prepared for serving
+    pub target: Target,
+    /// Headers to apply to response, without global rules
     pub headers: HeaderRules,
+    /// All rules for the response
+    pub response_headers: CompiledHeaders,
     /// Headers to apply to proxy request
     pub proxy_headers: HeaderRules,
+    /// The same, prepared for use
+    pub request_headers: CompiledHeaders,
     /// The path pattern that matched
     pub matched_path: String,
     /// Basic auth required by this matched route
@@ -183,6 +216,14 @@ pub struct Router {
 impl Router {
     /// Create a new router from resolved hosts
     pub fn new(hosts: &std::collections::HashMap<String, Arc<ResolvedHost>>) -> Self {
+        Self::with_global_headers(hosts, &HeaderRules::default())
+    }
+
+    /// Create a router whose results include header rules that apply to all hosts
+    pub fn with_global_headers(
+        hosts: &std::collections::HashMap<String, Arc<ResolvedHost>>,
+        global: &HeaderRules,
+    ) -> Self {
         let mut by_name: AHashMap<String, Vec<HostEntry>> = AHashMap::new();
 
         // Sort keys for deterministic order
@@ -194,7 +235,7 @@ impl Router {
             by_name.entry(hostname).or_default().push(HostEntry {
                 port,
                 listen: host.listen,
-                matcher: RouteMatcher::new(host),
+                matcher: RouteMatcher::with_global_headers(host, global),
             });
         }
 
@@ -220,7 +261,7 @@ impl Router {
     ///
     /// SECURITY: `host` is chosen by the client, so only hosts bound to the listener that
     /// accepted the connection are considered. The port in `host` only breaks ties.
-    pub fn route(&self, listener: SocketAddr, host: &str, path: &str) -> Option<MatchResult> {
+    pub fn route(&self, listener: SocketAddr, host: &str, path: &str) -> Option<Arc<MatchResult>> {
         let entry = self.entry(listener, host)?;
         let result = entry.matcher.match_path(path);
         match &result {
@@ -234,10 +275,9 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ResolvedHost, ResolvedRoute};
 
     /// Route on the listener whose port is in `host` (443 if absent).
-    fn route(router: &Router, host: &str, path: &str) -> Option<MatchResult> {
+    fn route(router: &Router, host: &str, path: &str) -> Option<Arc<MatchResult>> {
         let port = split_host(host).1.unwrap_or(443);
         router.route(SocketAddr::from(([0, 0, 0, 0], port)), host, path)
     }
@@ -892,7 +932,7 @@ mod tests {
         let matcher = RouteMatcher::new(&host);
         let result = matcher.match_path("/old").unwrap();
 
-        match result.action {
+        match result.action.clone() {
             RouteAction::Redirect { url, status } => {
                 assert_eq!(url, "https://example.com/new");
                 assert_eq!(status, 301);
@@ -947,7 +987,7 @@ mod tests {
         let matcher = RouteMatcher::new(&host);
         let result = matcher.match_path("/static/file.js").unwrap();
 
-        match result.action {
+        match result.action.clone() {
             RouteAction::StaticFiles {
                 dir,
                 index,
@@ -984,7 +1024,7 @@ mod tests {
         let matcher = RouteMatcher::new(&host);
         let result = matcher.match_path("/api/v1/users").unwrap();
 
-        match result.action {
+        match result.action.clone() {
             RouteAction::Proxy {
                 upstream,
                 preserve_host,

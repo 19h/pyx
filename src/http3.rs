@@ -3,35 +3,26 @@
 //! This module provides HTTP/3 support via QUIC transport, enabling
 //! low-latency connections with built-in multiplexing and encryption.
 
-use crate::config::{Http3Config, ResolvedConfig, RouteAction, TlsListenerConfig};
-use crate::limits::ConnectionLimits;
-use crate::middleware::{
-    apply_expires, apply_response_headers, basic_auth_challenge_response, default_security_headers,
-    is_basic_auth_authorized, redirect_response, status_response,
-};
-use crate::minify::minify_html_response;
-use crate::proxy::{ProxyError, ProxyRoute, ReverseProxy};
-use crate::routing::{MatchResult, Router, request_host};
-use crate::server::static_files::{StaticFileConfig, serve_static};
-use crate::tls::TlsManager;
-use crate::{Body, BoxError};
+use crate::BoxError;
+use crate::config::{Http3Config, TlsListenerConfig};
+use crate::server::{ClientConnection, Server, Transport};
 
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
-use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http::{HeaderMap, Request, Response, header};
+use http_body_util::BodyExt;
+use hyper::body::{Frame, SizeHint};
 use quinn::crypto::rustls::QuicServerConfig;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tracing::{debug, info, trace, warn};
 
 /// ALPN protocol identifier for HTTP/3
 pub const ALPN_H3: &[u8] = b"h3";
-
-/// Longest time a request may take, as for HTTP/1 and 2
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// HTTP/3 server statistics
 #[derive(Default)]
@@ -52,48 +43,30 @@ pub struct Http3Stats {
 
 /// HTTP/3 server instance
 pub struct Http3Server {
-    config: Arc<ResolvedConfig>,
-    router: Arc<Router>,
-    proxy: Arc<ReverseProxy>,
-    tls_manager: Arc<TlsManager>,
-    limits: Arc<ConnectionLimits>,
-    stats: Arc<Http3Stats>,
-    h3_config: Http3Config,
+    /// Handles the requests, and shares its certificates and connection limits
+    server: Arc<Server>,
+    stats: Http3Stats,
 }
 
 impl Http3Server {
-    /// Create a new HTTP/3 server
-    ///
-    /// Certificates and connection limits are shared with the HTTP/1 and 2 server.
-    pub fn new(
-        config: Arc<ResolvedConfig>,
-        router: Arc<Router>,
-        proxy: Arc<ReverseProxy>,
-        tls_manager: Arc<TlsManager>,
-        limits: Arc<ConnectionLimits>,
-    ) -> Self {
-        let h3_config = config.http3.clone();
-        Self {
-            config,
-            router,
-            proxy,
-            tls_manager,
-            limits,
-            stats: Arc::new(Http3Stats::default()),
-            h3_config,
-        }
+    pub fn new(server: Arc<Server>) -> Self {
+        Self { server, stats: Http3Stats::default() }
+    }
+
+    fn config(&self) -> &Http3Config {
+        &self.server.config.http3
     }
 
     /// Open HTTP/3 listeners for all TLS-enabled listeners (same ports as HTTPS) and serve
     /// them in the background. Fails if any of them cannot be opened.
     pub fn start(self: Arc<Self>) -> anyhow::Result<()> {
-        if !self.h3_config.enabled {
+        if !self.config().enabled {
             debug!("HTTP/3 is disabled, not starting QUIC listeners");
             return Ok(());
         }
 
         let mut endpoints = Vec::new();
-        for listener in &self.config.listeners {
+        for listener in &self.server.config.listeners {
             if let Some(tls_config) = &listener.tls_config {
                 let server_config = self.build_quic_server_config(tls_config)?;
                 let endpoint =
@@ -117,7 +90,7 @@ impl Http3Server {
 
     /// Accept connections on a QUIC endpoint
     async fn serve(self: Arc<Self>, addr: SocketAddr, endpoint: quinn::Endpoint) {
-        let shutdown = self.limits.shutdown();
+        let shutdown = self.server.limits.shutdown();
         tokio::pin!(shutdown);
         loop {
             let incoming = tokio::select! {
@@ -129,7 +102,7 @@ impl Http3Server {
             };
             let Some(incoming) = incoming else { return };
             let peer_addr = incoming.remote_address();
-            let guard = match self.limits.acquire(peer_addr.ip()) {
+            let guard = match self.server.limits.acquire(peer_addr.ip()) {
                 Ok(guard) => guard,
                 Err(e) => {
                     warn!("Rejecting {} (UDP): {}", peer_addr, e);
@@ -140,13 +113,13 @@ impl Http3Server {
             let server = Arc::clone(&self);
             server.stats.handshakes_started.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
-                let _guard = guard;
+                let client = ClientConnection::new(addr, peer_addr, Transport::Quic, guard);
                 let stats = &server.stats;
                 match incoming.await {
                     Ok(connection) => {
                         stats.handshakes_completed.fetch_add(1, Ordering::Relaxed);
                         stats.active_connections.fetch_add(1, Ordering::Relaxed);
-                        if let Err(e) = server.handle_connection(connection, addr, peer_addr).await {
+                        if let Err(e) = server.handle_connection(connection, client).await {
                             trace!("HTTP/3 connection error: {}", e);
                             stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
@@ -166,7 +139,7 @@ impl Http3Server {
         &self,
         tls_config: &TlsListenerConfig,
     ) -> anyhow::Result<quinn::ServerConfig> {
-        let server_crypto = self.tls_manager.build_server_config(tls_config, &[ALPN_H3])?;
+        let server_crypto = self.server.tls_manager.build_server_config(tls_config, &[ALPN_H3])?;
 
         // Convert to QUIC config
         let quic_server_config = QuicServerConfig::try_from(server_crypto)
@@ -178,34 +151,31 @@ impl Http3Server {
         let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
 
         // Set max concurrent bidirectional streams
-        transport_config.max_concurrent_bidi_streams(self.h3_config.max_concurrent_streams.into());
+        transport_config.max_concurrent_bidi_streams(self.config().max_concurrent_streams.into());
 
         // h3 needs unidirectional streams for control/QPACK
         transport_config.max_concurrent_uni_streams(3_u8.into());
 
         // Set idle timeout
         transport_config.max_idle_timeout(Some(
-            Duration::from_secs(self.h3_config.idle_timeout)
+            Duration::from_secs(self.config().idle_timeout)
                 .try_into()
                 .unwrap_or(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))),
         ));
 
         // Set receive window sizes
-        transport_config.stream_receive_window(self.h3_config.stream_receive_window.into());
-        transport_config.receive_window(self.h3_config.connection_receive_window.into());
+        transport_config.stream_receive_window(self.config().stream_receive_window.into());
+        transport_config.receive_window(self.config().connection_receive_window.into());
 
         Ok(server_config)
     }
 
     /// Handle a single QUIC connection
     async fn handle_connection(
-        &self,
+        self: &Arc<Self>,
         connection: quinn::Connection,
-        listener: SocketAddr,
-        peer_addr: SocketAddr,
+        client: ClientConnection,
     ) -> anyhow::Result<()> {
-        trace!("HTTP/3 connection from {}", peer_addr);
-
         // Create h3 connection using builder pattern
         // Explicitly specify Bytes as the buffer type
         let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
@@ -215,7 +185,7 @@ impl Http3Server {
 
         // Dropping the set cancels what is still running when the connection breaks
         let mut requests = tokio::task::JoinSet::new();
-        let shutdown = self.limits.shutdown();
+        let shutdown = self.server.limits.shutdown();
         tokio::pin!(shutdown);
         let mut stopping = false;
 
@@ -238,28 +208,17 @@ impl Http3Server {
                 Ok(Some(resolver)) => {
                     self.stats.requests.fetch_add(1, Ordering::Relaxed);
 
-                    // Resolve the request to get (request, stream)
-                    let stats = Arc::clone(&self.stats);
-                    let router = Arc::clone(&self.router);
-                    let proxy = Arc::clone(&self.proxy);
-                    let config = Arc::clone(&self.config);
-
+                    let (server, client) = (Arc::clone(self), client.clone());
                     requests.spawn(async move {
-                        match resolver.resolve_request().await {
+                        let handled = match resolver.resolve_request().await {
                             Ok((request, stream)) => {
-                                let handled = handle_request(
-                                    request, stream, listener, peer_addr, router, proxy, config,
-                                )
-                                .await;
-                                if let Err(e) = handled {
-                                    debug!("HTTP/3 request error: {}", e);
-                                    stats.errors.fetch_add(1, Ordering::Relaxed);
-                                }
+                                handle_request(&server.server, request, stream, &client).await
                             }
-                            Err(e) => {
-                                debug!("Failed to resolve HTTP/3 request: {}", e);
-                                stats.errors.fetch_add(1, Ordering::Relaxed);
-                            }
+                            Err(e) => Err(e.into()),
+                        };
+                        if let Err(e) = handled {
+                            debug!("HTTP/3 request error: {}", e);
+                            server.stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
                     });
                 }
@@ -281,260 +240,185 @@ impl Http3Server {
     }
 }
 
+/// Body of an HTTP/3 request, checked against its Content-Length
+struct RequestBody<S>
+where
+    S: h3::quic::RecvStream,
+{
+    stream: RequestStream<S, Bytes>,
+    /// Bytes still to come, if announced
+    remaining: Option<u64>,
+    /// Held back until the end of the stream shows that nothing follows it
+    last: Option<Bytes>,
+    done: bool,
+}
+
+impl<S> RequestBody<S>
+where
+    S: h3::quic::RecvStream,
+{
+    fn finish(&mut self, error: &'static str) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.done = true;
+        self.stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+        Poll::Ready(Some(Err(error.into())))
+    }
+}
+
+impl<S> hyper::body::Body for RequestBody<S>
+where
+    S: h3::quic::RecvStream + Unpin,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        while !self.done {
+            let data = match ready!(self.stream.poll_recv_data(cx)) {
+                Ok(Some(mut data)) => data.copy_to_bytes(data.remaining()),
+                Ok(None) => {
+                    if self.remaining.is_some_and(|n| n > 0) {
+                        return self.finish("body is shorter than Content-Length");
+                    }
+                    self.done = true;
+                    return Poll::Ready(self.last.take().map(|data| Ok(Frame::data(data))));
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Poll::Ready(Some(Err(e.into())));
+                }
+            };
+            if data.is_empty() {
+                continue;
+            }
+            match self.remaining {
+                Some(remaining) if data.len() as u64 > remaining => {
+                    return self.finish("body is longer than Content-Length");
+                }
+                Some(remaining) if data.len() as u64 == remaining => {
+                    self.remaining = Some(0);
+                    self.last = Some(data);
+                }
+                Some(remaining) => {
+                    self.remaining = Some(remaining - data.len() as u64);
+                    return Poll::Ready(Some(Ok(Frame::data(data))));
+                }
+                None => return Poll::Ready(Some(Ok(Frame::data(data)))),
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let held = self.last.as_ref().map_or(0, |data| data.len() as u64);
+        match self.remaining {
+            Some(remaining) => SizeHint::with_exact(remaining + held),
+            None => SizeHint::default(),
+        }
+    }
+}
+
+impl<S> Drop for RequestBody<S>
+where
+    S: h3::quic::RecvStream,
+{
+    fn drop(&mut self) {
+        if !self.done {
+            // The response does not need the rest of the body.
+            self.stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        }
+    }
+}
+
+/// The announced body length. Unlike `hyper`, `h3` does not check it.
+fn content_length(headers: &HeaderMap) -> Result<Option<u64>, &'static str> {
+    let mut lines = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    let digits = line.to_str().ok().filter(|s| s.bytes().all(|b| b.is_ascii_digit()));
+    match (digits.and_then(|s| s.parse().ok()), lines.next()) {
+        (Some(length), None) => Ok(Some(length)),
+        _ => Err("invalid Content-Length"),
+    }
+}
+
 /// Handle a single HTTP/3 request
 async fn handle_request<S>(
-    mut request: Request<()>,
-    mut stream: RequestStream<S, Bytes>,
-    listener: SocketAddr,
-    peer_addr: SocketAddr,
-    router: Arc<Router>,
-    proxy: Arc<ReverseProxy>,
-    config: Arc<ResolvedConfig>,
+    server: &Server,
+    request: Request<()>,
+    stream: RequestStream<S, Bytes>,
+    client: &ClientConnection,
 ) -> anyhow::Result<()>
 where
-    S: h3::quic::BidiStream<Bytes> + Send + 'static,
+    S: h3::quic::BidiStream<Bytes>,
+    S::RecvStream: Send + Sync + Unpin + 'static,
 {
-    // SECURITY: everything below must see the same path that is authorised.
-    let path_and_host = crate::request_path::normalize_uri(request.uri())
-        .map_err(|e| e.to_string())
-        .and_then(|uri| {
-            let host = request_host(&uri, request.headers()).map_err(|e| e.to_string())?;
-            let host = host.to_string();
-            Ok((uri, host))
-        });
-    let host = match path_and_host {
-        Ok((uri, host)) => {
-            *request.uri_mut() = uri;
-            host
-        }
+    let (mut stream, receiver) = stream.split();
+    let remaining = match content_length(request.headers()) {
+        Ok(length) => length,
         Err(message) => {
-            let response = Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(())
-                .unwrap();
-            stream.send_response(response).await?;
-            stream.send_data(Bytes::from(message)).await?;
-            stream.finish().await?;
-            return Ok(());
+            stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+            anyhow::bail!(message);
         }
     };
+    let is_head = request.method() == http::Method::HEAD;
+    let body = RequestBody { stream: receiver, remaining, last: None, done: false };
+    let response = server.handle_request(request.map(|()| body), client).await;
 
-    let host = host.as_str();
-    let path = request.uri().path();
+    let (parts, mut body) = response.into_parts();
+    stream.send_response(Response::from_parts(parts, ())).await?;
 
-    trace!(
-        "HTTP/3 request: {} {} {} from {}",
-        request.method(),
-        host,
-        path,
-        peer_addr
-    );
-
-    // Route the request
-    let result = match router.route(listener, host, path) {
-        Some(r) => r,
-        None => {
-            debug!("No route for {} {}", host, path);
-            let response = Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(())
-                .unwrap();
-            stream.send_response(response).await?;
-            stream.send_data(Bytes::from("Not Found")).await?;
-            stream.finish().await?;
-            return Ok(());
-        }
-    };
-
-    if let Some(auth) = &result.auth {
-        if !is_basic_auth_authorized(request.headers(), auth) {
-            debug!("HTTP/3 basic auth failed for {} {}", host, path);
-            let auth_response = basic_auth_challenge_response(&auth.realm);
-            let (parts, body) = auth_response.into_parts();
-            let body = body.collect().await?.to_bytes();
-            stream
-                .send_response(Response::from_parts(parts, ()))
-                .await?;
-            stream.send_data(body).await?;
-            stream.finish().await?;
-            return Ok(());
-        }
-
-        request.headers_mut().remove(http::header::AUTHORIZATION);
-    }
-
-    // Read request body from stream (needed for proxy)
-    let limit = config.limit_request_body;
-    let received = tokio::time::timeout(REQUEST_TIMEOUT, read_request_body(&mut stream, limit));
-    let request_body = match received.await {
-        Ok(body) => match body? {
-            Some(body) => body,
-            None => return send_error(stream, StatusCode::PAYLOAD_TOO_LARGE).await,
-        },
-        Err(_) => return send_error(stream, StatusCode::REQUEST_TIMEOUT).await,
-    };
-
-    // Execute the action
-    let mut response =
-        match execute_action(&request, request_body, &result, &proxy, &config, peer_addr).await {
-            Ok(r) => r,
+    while !is_head && let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
             Err(e) => {
-                warn!("HTTP/3 request error: {}", e);
-                // Details stay in the log; they can name internal hosts.
-                return send_error(stream, e.status_code()).await;
+                // Without a reset, the client would take the partial body as complete.
+                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                anyhow::bail!("response body error: {}", e);
             }
         };
-    if result.minify.as_ref().is_some_and(|m| m.html) {
-        response = minify_html_response(request.method(), response).await;
-    }
-
-    // Send response
-    let (parts, mut body) = response.into_parts();
-    stream
-        .send_response(Response::from_parts(parts, ()))
-        .await?;
-
-    if request.method() != http::Method::HEAD {
-        while let Some(frame) = body.frame().await {
-            let frame = match frame {
-                Ok(frame) => frame,
-                Err(e) => {
-                    // Without a reset, the client would take the partial body as complete.
-                    stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                    anyhow::bail!("response body error: {}", e);
-                }
-            };
-            match frame.into_data() {
-                Ok(data) => stream.send_data(data).await?,
-                Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        stream.send_trailers(trailers).await?;
-                    }
+        match frame.into_data() {
+            Ok(data) => stream.send_data(data).await?,
+            Err(frame) => {
+                if let Ok(trailers) = frame.into_trailers() {
+                    stream.send_trailers(trailers).await?;
                 }
             }
         }
     }
 
     stream.finish().await?;
-
     Ok(())
-}
-
-async fn send_error<S>(mut stream: RequestStream<S, Bytes>, status: StatusCode) -> anyhow::Result<()>
-where
-    S: h3::quic::BidiStream<Bytes>,
-{
-    let mut response = Response::new(());
-    *response.status_mut() = status;
-    stream.send_response(response).await?;
-    let text = status.canonical_reason().unwrap_or("Error");
-    stream.send_data(Bytes::from_static(text.as_bytes())).await?;
-    stream.finish().await?;
-    Ok(())
-}
-
-/// Read the request body from an HTTP/3 stream. Returns None if it exceeds `limit`.
-async fn read_request_body<S>(
-    stream: &mut RequestStream<S, Bytes>,
-    limit: u64,
-) -> anyhow::Result<Option<Bytes>>
-where
-    S: h3::quic::BidiStream<Bytes>,
-{
-    let mut body = bytes::BytesMut::new();
-    while let Some(data) = stream.recv_data().await? {
-        if (body.len() + data.remaining()) as u64 > limit {
-            return Ok(None);
-        }
-        body.put(data);
-    }
-    Ok(Some(body.freeze()))
-}
-
-/// Execute a route action
-async fn execute_action(
-    request: &Request<()>,
-    request_body: Bytes,
-    route: &MatchResult,
-    proxy: &ReverseProxy,
-    config: &ResolvedConfig,
-    peer_addr: SocketAddr,
-) -> Result<Response<Body>, ProxyError> {
-    let global_headers = default_security_headers().merge_with(&config.global_headers);
-
-    match &route.action {
-        RouteAction::Redirect { url, status } => {
-            let mut response = redirect_response(*status, url);
-            let merged_headers = global_headers.merge_with(&route.headers);
-            apply_response_headers(&mut response, &merged_headers);
-            apply_expires(&mut response, route.expires);
-
-            Ok(response.map(|body| body.map_err(|e| match e {}).boxed()))
-        }
-
-        RouteAction::Status => {
-            let mut response = status_response();
-            let merged_headers = global_headers.merge_with(&route.headers);
-            apply_response_headers(&mut response, &merged_headers);
-            apply_expires(&mut response, route.expires);
-
-            Ok(response.map(|body| body.map_err(|e| match e {}).boxed()))
-        }
-
-        RouteAction::StaticFiles {
-            dir,
-            index,
-            send_gzip,
-            dirlisting,
-        } => {
-            let static_config = StaticFileConfig {
-                root: dir.clone(),
-                index: index.clone(),
-                send_gzip: *send_gzip,
-                dirlisting: *dirlisting,
-                prefix: route.matched_path.clone(),
-            };
-
-            match serve_static(request, &static_config).await {
-                Ok(mut response) => {
-                    let merged_headers = global_headers.merge_with(&route.headers);
-                    apply_response_headers(&mut response, &merged_headers);
-                    apply_expires(&mut response, route.expires);
-                    Ok(response)
-                }
-                Err(e) => Ok(e.response()),
-            }
-        }
-
-        RouteAction::Proxy {
-            upstream,
-            preserve_host,
-        } => {
-            let response_headers = global_headers.merge_with(&route.headers);
-            let proxy_route = ProxyRoute {
-                upstream,
-                preserve_host: *preserve_host,
-                proxy_headers: &route.proxy_headers,
-                response_headers: &response_headers,
-                client_ip: peer_addr.ip(),
-                // HTTP/3 is always encrypted
-                client_scheme: "https",
-            };
-            let (parts, ()) = request.clone().into_parts();
-            let request = Request::from_parts(parts, Full::new(request_body));
-
-            let mut response = proxy.proxy(request, proxy_route).await?;
-            apply_expires(&mut response, route.expires);
-            Ok(response.map(|body| body.map_err(BoxError::from).boxed()))
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{HeaderRules, Http2Config, Http3Config};
-    use std::collections::HashMap;
+    use http::StatusCode;
+
+    #[test]
+    fn content_length_is_strict() {
+        let parse = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(header::CONTENT_LENGTH, value.parse().unwrap());
+            }
+            content_length(&headers)
+        };
+        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(parse(&["0"]), Ok(Some(0)));
+        assert_eq!(parse(&["1000"]), Ok(Some(1000)));
+        for bad in [&["+1"][..], &["-1"], &[""], &["1, 1"], &["0x1"], &["1", "1"], &["1", "2"], &["99999999999999999999"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
 
     // =========================================================================
     // Http3Stats tests
@@ -681,173 +565,6 @@ mod tests {
     }
 
     // =========================================================================
-    // Http3Server creation tests
-    // =========================================================================
-
-    fn create_test_config() -> ResolvedConfig {
-        ResolvedConfig {
-            num_threads: 4,
-            pid_file: None,
-            hosts: HashMap::new(),
-            listeners: vec![],
-            global_headers: HeaderRules::default(),
-            proxy_timeout_io: Duration::from_secs(30),
-            limit_request_body: 10 * 1024 * 1024,
-            tcp_listeners: vec![],
-            http2: Http2Config::default(),
-            http3: Http3Config {
-                enabled: true,
-                max_concurrent_streams: 256,
-                idle_timeout: 30,
-                stream_receive_window: 1024 * 1024,
-                connection_receive_window: 2 * 1024 * 1024,
-            },
-            max_connections: 100,
-            max_connections_per_ip: 0,
-        }
-    }
-
-    #[tokio::test]
-    async fn test_http3_server_creation() {
-        let config = Arc::new(create_test_config());
-        let router = Arc::new(Router::new(&config.hosts));
-        let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
-
-        let server = Http3Server::new(
-            Arc::clone(&config),
-            router,
-            proxy,
-            Arc::new(TlsManager::new()),
-            Arc::default(),
-        );
-
-        assert!(server.h3_config.enabled);
-        assert_eq!(server.h3_config.max_concurrent_streams, 256);
-    }
-
-    #[tokio::test]
-    async fn test_http3_server_disabled() {
-        let mut config = create_test_config();
-        config.http3.enabled = false;
-        let config = Arc::new(config);
-        let router = Arc::new(Router::new(&config.hosts));
-        let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
-
-        let server = Http3Server::new(
-            Arc::clone(&config),
-            router,
-            proxy,
-            Arc::new(TlsManager::new()),
-            Arc::default(),
-        );
-
-        assert!(!server.h3_config.enabled);
-    }
-
-    // =========================================================================
-    // Route action tests (execute_action)
-    // =========================================================================
-
-    #[tokio::test]
-    async fn test_execute_action_redirect() {
-        let config = create_test_config();
-        let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
-
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri("/old-page")
-            .body(())
-            .unwrap();
-
-        let route = MatchResult { minify: None,
-            action: RouteAction::Redirect {
-                url: "https://example.com/new-page".to_string(),
-                status: 301,
-            },
-            headers: HeaderRules::default(),
-            proxy_headers: HeaderRules::default(),
-            matched_path: "/old-page".to_string(),
-            auth: None,
-            expires: None,
-        };
-
-        let peer_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let result =
-            execute_action(&request, Bytes::new(), &route, &proxy, &config, peer_addr).await;
-
-        assert!(result.is_ok());
-        let response = result.unwrap();
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
-        assert!(response.headers().get("location").is_some());
-    }
-
-    #[tokio::test]
-    async fn test_execute_action_status() {
-        let config = create_test_config();
-        let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
-
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri("/status")
-            .body(())
-            .unwrap();
-
-        let route = MatchResult { minify: None,
-            action: RouteAction::Status,
-            headers: HeaderRules::default(),
-            proxy_headers: HeaderRules::default(),
-            matched_path: "/status".to_string(),
-            auth: None,
-            expires: None,
-        };
-
-        let peer_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let result =
-            execute_action(&request, Bytes::new(), &route, &proxy, &config, peer_addr).await;
-
-        assert!(result.is_ok());
-        let response = result.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn test_execute_action_static_not_found() {
-        let config = create_test_config();
-        let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
-
-        // Use temp directory which exists but has no files
-        let temp_dir = std::env::temp_dir();
-
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri("/definitely_nonexistent_file_12345.html")
-            .body(())
-            .unwrap();
-
-        let route = MatchResult { minify: None,
-            action: RouteAction::StaticFiles {
-                dir: temp_dir,
-                index: vec!["index.html".to_string()],
-                send_gzip: false,
-                dirlisting: false,
-            },
-            headers: HeaderRules::default(),
-            proxy_headers: HeaderRules::default(),
-            matched_path: "/".to_string(),
-            auth: None,
-            expires: None,
-        };
-
-        let peer_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let result =
-            execute_action(&request, Bytes::new(), &route, &proxy, &config, peer_addr).await;
-
-        assert!(result.is_ok());
-        let response = result.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    // =========================================================================
     // Request/Response header tests
     // =========================================================================
 
@@ -963,43 +680,6 @@ mod tests {
             assert_eq!(response.status(), status);
             assert!(!response.body().is_empty());
         }
-    }
-
-    // =========================================================================
-    // Proxy integration tests
-    // =========================================================================
-
-    #[tokio::test]
-    async fn test_proxy_action_with_invalid_upstream() {
-        let config = create_test_config();
-        let proxy = ReverseProxy::new(crate::proxy::ProxyConfig::default());
-
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri("/api/test")
-            .header("host", "example.com")
-            .body(())
-            .unwrap();
-
-        // Invalid upstream URL with malformed format
-        let route = MatchResult { minify: None,
-            action: RouteAction::Proxy {
-                upstream: "not-a-valid-url".to_string(), // Invalid URL format
-                preserve_host: false,
-            },
-            headers: HeaderRules::default(),
-            proxy_headers: HeaderRules::default(),
-            matched_path: "/api".to_string(),
-            auth: None,
-            expires: None,
-        };
-
-        let peer_addr: SocketAddr = "192.168.1.1:12345".parse().unwrap();
-        let result =
-            execute_action(&request, Bytes::new(), &route, &proxy, &config, peer_addr).await;
-
-        // Should fail due to invalid URL format
-        assert!(result.is_err());
     }
 
     // =========================================================================

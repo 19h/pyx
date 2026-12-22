@@ -280,19 +280,10 @@ pub fn run() -> anyhow::Result<()> {
             info!("Started {} TCP proxy listeners", tcp_tasks.len());
         }
 
-        let resolved_arc = std::sync::Arc::new(resolved);
-        let server =
-            server::Server::new((*resolved_arc).clone(), config.clone(), limits.clone());
+        let server = server::Server::new(resolved, config, limits.clone());
 
         // Start HTTP/3 server if enabled
-        std::sync::Arc::new(http3::Http3Server::new(
-            resolved_arc,
-            server.router(),
-            server.proxy(),
-            server.tls_manager(),
-            limits.clone(),
-        ))
-        .start()?;
+        std::sync::Arc::new(http3::Http3Server::new(server.clone())).start()?;
 
         let mut signals = Signals::new()?;
         let signal_limits = limits.clone();

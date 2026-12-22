@@ -3,6 +3,8 @@
 //! Routing, authorisation, the file server and upstreams must all agree on what a path
 //! means. Every request path goes through [`normalize`] once, before anything reads it.
 
+use std::borrow::Cow;
+
 /// The path could be read differently by different components, or leaves the root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("Bad Request")]
@@ -18,8 +20,11 @@ fn is_unreserved(byte: u8) -> bool {
 }
 
 /// Percent-decode a segment. Malformed escapes are literal text.
-pub(crate) fn decode(segment: &str) -> Vec<u8> {
+pub(crate) fn decode(segment: &str) -> Cow<'_, [u8]> {
     let bytes = segment.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Cow::Borrowed(bytes);
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -31,7 +36,7 @@ pub(crate) fn decode(segment: &str) -> Vec<u8> {
             i += 1;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Decode escapes that never needed encoding, and encode stray `%` signs, so that a later
@@ -68,6 +73,13 @@ fn hides_dot_segment(decoded: &[u8], separators: &[u8]) -> bool {
         let name = part.split(|b| *b == b';').next().unwrap_or_default();
         matches!(name, b"." | b"..")
     })
+}
+
+/// Whether [`normalize`] certainly leaves this path unchanged. Most paths are like this.
+pub fn is_normal(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.bytes().any(|b| matches!(b, b'%' | 0))
+        && !path.contains("/.")
 }
 
 /// Resolve dot segments and unify escapes. Repeated slashes are kept, since some
@@ -110,6 +122,9 @@ pub fn is_unambiguous(path: &str) -> bool {
 
 /// Replace the path of `uri` with its normalised form.
 pub fn normalize_uri(uri: &http::Uri) -> Result<http::Uri, InvalidPath> {
+    if is_normal(uri.path()) {
+        return Ok(uri.clone());
+    }
     let path = normalize(uri.path())?;
     if path == uri.path() {
         return Ok(uri.clone());
@@ -125,14 +140,14 @@ pub fn normalize_uri(uri: &http::Uri) -> Result<http::Uri, InvalidPath> {
 
 /// Decoded form of a normalised path, for comparing with route patterns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatchKey {
+pub struct MatchKey<'a> {
     /// An encoded slash is part of its segment.
-    segments: Vec<Vec<u8>>,
+    segments: Vec<Cow<'a, [u8]>>,
     trailing_slash: bool,
 }
 
-impl MatchKey {
-    pub fn new(path: &str) -> Self {
+impl<'a> MatchKey<'a> {
+    pub fn new(path: &'a str) -> Self {
         Self {
             segments: path
                 .split('/')
@@ -143,12 +158,23 @@ impl MatchKey {
         }
     }
 
+    pub fn into_owned(self) -> MatchKey<'static> {
+        MatchKey {
+            segments: self.segments.into_iter().map(|s| Cow::Owned(s.into_owned())).collect(),
+            trailing_slash: self.trailing_slash,
+        }
+    }
+
+    pub fn has_encoded_slash(&self) -> bool {
+        self.segments.iter().any(|s| s.contains(&b'/'))
+    }
+
     /// The same path as seen by a backend that decodes `%2F` before splitting.
     pub fn with_slashes_decoded(&self) -> Self {
-        let split = |s: &Vec<u8>| -> Vec<Vec<u8>> {
+        let split = |s: &Cow<'a, [u8]>| -> Vec<Cow<'a, [u8]>> {
             s.split(|b| *b == b'/')
                 .filter(|p| !p.is_empty())
-                .map(<[u8]>::to_vec)
+                .map(|p| Cow::Owned(p.to_vec()))
                 .collect()
         };
         Self {
@@ -158,7 +184,7 @@ impl MatchKey {
     }
 
     /// Whether this route pattern covers `path`, at a segment boundary.
-    pub fn covers(&self, path: &MatchKey) -> bool {
+    pub fn covers(&self, path: &MatchKey<'_>) -> bool {
         path.segments.starts_with(&self.segments)
     }
 
@@ -272,10 +298,12 @@ mod tests {
                 ], 0..14)
         ) {
             let path = format!("/{}", path.concat());
+            prop_assert!(!is_normal(&path) || normalize(&path).is_ok(), "{}", path);
             if let Ok(once) = normalize(&path) {
                 prop_assert_eq!(normalize(&once), Ok(once.clone()));
+                prop_assert!(!is_normal(&path) || once == path, "{}", path);
                 for segment in MatchKey::new(&once).with_slashes_decoded().segments {
-                    prop_assert!(segment != b".." && segment != b".", "{} -> {}", path, once);
+                    prop_assert!(*segment != *b".." && *segment != *b".", "{} -> {}", path, once);
                 }
             }
         }

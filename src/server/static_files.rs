@@ -9,17 +9,17 @@
 //! - Conditional requests (If-None-Match, If-Modified-Since, If-Range)
 
 use crate::request_path::{decode, strip_route};
-use crate::{Body, BoxError, full_body};
-use futures_util::StreamExt;
+#[cfg(target_os = "linux")]
+use crate::server::file_io::CachedDir;
+use crate::server::file_io::{FileBody, NotCached};
+use crate::{Body, full_body};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, StreamBody};
-use hyper::body::Frame;
+use http_body_util::BodyExt;
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
 
 /// Configuration for static file serving
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ enum Found {
 struct OpenFile {
     file: fs::File,
     metadata: Metadata,
-    content_type: String,
+    content_type: &'static str,
     /// The file is the precompressed variant
     gzipped: bool,
     /// The response depends on Accept-Encoding
@@ -66,13 +66,16 @@ pub async fn serve_static<B>(
 
     let full_path = request.uri().path();
     let wants_gzip = accepts_gzip(request.headers());
-    let found = {
-        let config = config.clone();
-        let path = full_path.to_string();
-        // File system calls can block for a long time
-        tokio::task::spawn_blocking(move || locate(&config, &path, wants_gzip))
-            .await
-            .map_err(|e| StaticFileError::IoError(e.to_string()))??
+    let found = match locate_cached(config, full_path, wants_gzip) {
+        Ok(found) => found?,
+        Err(NotCached) => {
+            let config = config.clone();
+            let path = full_path.to_string();
+            // File system calls can block for a long time
+            tokio::task::spawn_blocking(move || locate(&config, &path, wants_gzip))
+                .await
+                .map_err(|e| StaticFileError::IoError(e.to_string()))??
+        }
     };
 
     match found {
@@ -160,12 +163,85 @@ fn open_file(
         metadata: file.metadata()?,
         file,
         // By the requested name, not the compressed one
-        content_type: mime_guess::from_path(path)
-            .first_or_octet_stream()
-            .to_string(),
+        content_type: content_type(path),
         gzipped: chosen.is_some(),
         has_gzip_variant,
     })
+}
+
+fn content_type(path: &Path) -> &'static str {
+    mime_guess::from_path(path)
+        .first_raw()
+        .unwrap_or("application/octet-stream")
+}
+
+/// Do the work of [`locate`] without waiting, if the kernel has everything in its cache.
+/// Listings and unusual cases are left to `locate`.
+#[cfg(target_os = "linux")]
+fn locate_cached(
+    config: &StaticFileConfig,
+    full_path: &str,
+    wants_gzip: bool,
+) -> Result<Result<Found, StaticFileError>, NotCached> {
+    let path = match relative_path(strip_route(full_path, &config.prefix)) {
+        Ok(path) => path,
+        Err(e) => return Ok(Err(e)),
+    };
+    let root = CachedDir::open(&config.root)?;
+    let mut found = None;
+    if full_path.ends_with('/') {
+        for index in &config.index {
+            let path = path.join(index);
+            if let Some(file) = root.open_file(&path)? {
+                found = Some((path, file));
+                break;
+            }
+        }
+    } else if !path.as_os_str().is_empty() {
+        match root.open_file(&path)? {
+            Some(file) => found = Some((path, file)),
+            None => return Ok(Err(StaticFileError::NotFound)),
+        }
+    }
+    let (path, file) = found.ok_or(NotCached)?;
+    let metadata = file.metadata().map_err(|_| NotCached)?;
+    if metadata.is_dir() && !full_path.ends_with('/') {
+        return Ok(Ok(Found::NeedsSlash));
+    }
+    if !metadata.is_file() {
+        return Err(NotCached);
+    }
+
+    let mut found = OpenFile {
+        content_type: content_type(&path),
+        file,
+        metadata,
+        gzipped: false,
+        has_gzip_variant: false,
+    };
+    if config.send_gzip {
+        let mut name = path.into_os_string();
+        name.push(".gz");
+        if let Some(file) = root.open_file(Path::new(&name))? {
+            let metadata = file.metadata().map_err(|_| NotCached)?;
+            if metadata.is_file() {
+                found.has_gzip_variant = true;
+                if wants_gzip {
+                    found = OpenFile { file, metadata, gzipped: true, ..found };
+                }
+            }
+        }
+    }
+    Ok(Ok(Found::File(found)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn locate_cached(
+    _: &StaticFileConfig,
+    _: &str,
+    _: bool,
+) -> Result<Result<Found, StaticFileError>, NotCached> {
+    Err(NotCached)
 }
 
 /// Whether Accept-Encoding allows gzip
@@ -259,9 +335,7 @@ async fn serve_file<B>(
     }
 
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(value) = HeaderValue::from_str(&found.content_type) {
-        headers.insert(header::CONTENT_TYPE, value);
-    }
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(found.content_type));
     if found.gzipped {
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
@@ -299,14 +373,8 @@ async fn serve_file<B>(
         .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
 
     if request.method() != Method::HEAD {
-        let mut file = tokio::fs::File::from_std(found.file);
-        if start > 0 {
-            file.seek(std::io::SeekFrom::Start(start)).await?;
-        }
-        // The limit also keeps to Content-Length if the file grows meanwhile
-        let chunks = ReaderStream::with_capacity(file.take(length), 64 * 1024)
-            .map(|chunk| chunk.map(Frame::data).map_err(BoxError::from));
-        *response.body_mut() = BodyExt::boxed(StreamBody::new(chunks));
+        // The length also keeps to Content-Length if the file grows meanwhile
+        *response.body_mut() = FileBody::new(found.file, start, length).boxed();
     }
     Ok(response)
 }
@@ -550,7 +618,7 @@ fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort
         let name = entry.name.to_string_lossy();
         let icon = if entry.is_dir { "📁" } else { get_file_icon(&name) };
         let mut child_segments = segments.clone();
-        child_segments.push(entry.name.as_encoded_bytes().to_vec());
+        child_segments.push(Cow::Borrowed(entry.name.as_encoded_bytes()));
         // Percent-encode every segment (RFC 3986), then HTML-escape the href
         // for the attribute context. The visible name is only HTML-escaped.
         let href = html_escape(&encode_absolute_path(&child_segments, entry.is_dir));
@@ -667,19 +735,19 @@ fn get_file_icon(name: &str) -> &'static str {
     }
 }
 
-/// Resolve and sanitize file path
-fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileError> {
+/// The file name, relative to the root, that a request path stands for. Has no `..`.
+fn relative_path(request_path: &str) -> Result<PathBuf, StaticFileError> {
     // Split the *raw* (still percent-encoded) path on '/' and decode each segment
     // individually. Per RFC 3986, '/' is the only path delimiter, so a
     // percent-encoded slash ("%2F") is a literal character within a segment, not a
     // separator. Decoding per-segment (rather than decoding the whole path and
     // then splitting) preserves that distinction the way a compliant server does.
-    let mut segments: Vec<Vec<u8>> = Vec::new();
+    let mut segments: Vec<Cow<'_, [u8]>> = Vec::new();
 
     for raw_segment in request_path.split('/') {
         let segment = decode(raw_segment);
 
-        match segment.as_slice() {
+        match &*segment {
             // Empty (a collapsed "//") or "." current-directory segment: drop it.
             b"" | b"." => continue,
             // Dot-segment removal (RFC 3986 §5.2.4): a ".." pops the previous
@@ -718,13 +786,20 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
     }
 
     // Build path from the sanitized segments.
-    let mut path = root.to_path_buf();
+    let mut path = PathBuf::new();
     for segment in segments {
         #[cfg(unix)]
-        path.push(<OsString as std::os::unix::ffi::OsStringExt>::from_vec(segment));
+        path.push(<OsString as std::os::unix::ffi::OsStringExt>::from_vec(segment.into_owned()));
         #[cfg(not(unix))]
-        path.push(String::from_utf8(segment).map_err(|_| StaticFileError::NotFound)?);
+        path.push(String::from_utf8(segment.into_owned()).map_err(|_| StaticFileError::NotFound)?);
     }
+
+    Ok(path)
+}
+
+/// Resolve and sanitize file path. Blocking.
+fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileError> {
+    let path = root.join(relative_path(request_path)?);
 
     // Canonicalize the root to get absolute path and resolve symlinks
     let canonical_root = canonical_root(root)?;
@@ -759,7 +834,7 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
 /// The URI path may mix encodings (`Peter's%20things` vs `Peter%27s%20things`)
 /// because `'` and `+` are allowed unencoded in RFC 3986 paths. Decoding per
 /// segment yields the filesystem names we then re-encode for hrefs.
-fn decode_path_segments(path: &str) -> Vec<Vec<u8>> {
+fn decode_path_segments(path: &str) -> Vec<Cow<'_, [u8]>> {
     path.split('/').filter(|s| !s.is_empty()).map(decode).collect()
 }
 
@@ -881,7 +956,7 @@ mod tests {
     use http_body_util::Full;
 
     fn urlencoding_decode(s: &str) -> Result<String, std::string::FromUtf8Error> {
-        String::from_utf8(decode(s))
+        String::from_utf8(decode(s).into_owned())
     }
 
     /// Partial range, or None if the whole file or an error is sent
