@@ -544,10 +544,11 @@ impl Client {
                 use bytes::Buf;
                 let request = build(authority).body(()).unwrap();
                 let mut stream = sender.clone().send_request(request).await.ok()?;
-                if !body.is_empty() {
-                    let _ = stream.send_data(bytes::Bytes::copy_from_slice(body)).await;
+                let data = bytes::Bytes::copy_from_slice(body);
+                // pyx may refuse the body. The client library cannot finish after that.
+                if body.is_empty() || stream.send_data(data).await.is_ok() {
+                    let _ = stream.finish().await;
                 }
-                let _ = stream.finish().await;
                 let response = stream.recv_response().await.ok()?;
                 let mut out = Vec::new();
                 while let Some(mut data) = stream.recv_data().await.ok()? {

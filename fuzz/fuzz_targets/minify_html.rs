@@ -12,7 +12,7 @@ fuzz_target!(|html: &[u8]| {
             .header("content-length", html.len())
             .body(pyx::full_body(html.to_vec()))
             .unwrap();
-        let response = minify_html_response(&Method::GET, response).await;
+        let response = minify_html_response(&Method::GET, response, None).await;
         let length = response.headers().get("content-length").map(|v| v.to_str().unwrap().to_string());
         let body = response.into_body().collect().await.unwrap().to_bytes();
         if let Some(length) = length {

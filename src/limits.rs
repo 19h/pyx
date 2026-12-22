@@ -7,11 +7,11 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-pub const DEFAULT_MAX_CONNECTIONS: u32 = 10_000;
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 100_000;
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: u32 = 100;
 /// Bounds the memory used for counters
 const MAX_TRACKED_IPS: usize = 100_000;
@@ -34,6 +34,14 @@ pub struct ConnectionLimits {
     total: Arc<Semaphore>,
     per_ip: Mutex<LruCache<IpAddr, Arc<AtomicUsize>>>,
     shutdown: watch::Sender<bool>,
+    rejections: Mutex<Rejections>,
+}
+
+/// Rejected connections that have not been logged yet
+#[derive(Default)]
+struct Rejections {
+    count: u64,
+    last_logged: Option<Instant>,
 }
 
 /// Holds a connection's place in the limits until dropped.
@@ -73,6 +81,19 @@ impl ConnectionLimits {
             total: Arc::new(Semaphore::new(max_total as usize)),
             per_ip: Mutex::new(LruCache::new(NonZeroUsize::new(MAX_TRACKED_IPS).unwrap())),
             shutdown: watch::Sender::new(false),
+            rejections: Mutex::default(),
+        }
+    }
+
+    /// Log a rejected connection, at most once a second: a flood must not also fill the log.
+    pub fn log_rejection(&self, peer: SocketAddr, reason: LimitReached) {
+        let mut rejections = self.rejections.lock();
+        rejections.count += 1;
+        if rejections.last_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let count = std::mem::take(&mut rejections.count);
+            rejections.last_logged = Some(Instant::now());
+            drop(rejections);
+            tracing::warn!("Rejecting {}: {} ({} rejected since last logged)", peer, reason, count);
         }
     }
 
@@ -118,6 +139,42 @@ impl ConnectionLimits {
     }
 }
 
+/// Allow as many open files as the system lets this process have. Returns the new limit.
+#[cfg(unix)]
+pub fn raise_open_files() -> Option<u64> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let Rlimit { current, maximum } = getrlimit(Resource::Nofile);
+    if current == maximum || setrlimit(Resource::Nofile, Rlimit { current: maximum, maximum }).is_ok() {
+        maximum
+    } else {
+        current
+    }
+}
+
+#[cfg(not(unix))]
+pub fn raise_open_files() -> Option<u64> {
+    None
+}
+
+/// The most connections to accept with this many open files: a proxied connection needs two.
+pub fn connections_for(open_files: Option<u64>) -> u32 {
+    // For listeners, logs and the runtime
+    const RESERVED: u64 = 100;
+    let most = open_files.map_or(u64::MAX, |n| n.saturating_sub(RESERVED) / 2);
+    u32::try_from(most).unwrap_or(u32::MAX).max(1)
+}
+
+/// Bind a TCP listener with a long queue for new connections. The system may shorten it.
+pub fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    const BACKLOG: u32 = 16_384;
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    // As TcpListener::bind does; on Windows, this would let others take the port.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(BACKLOG)
+}
+
 /// Accept a connection, waiting between failed attempts
 pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
@@ -141,7 +198,7 @@ mod tests {
 
     #[test]
     fn counts_per_client_and_releases() {
-        let limits = ConnectionLimits::default();
+        let limits = ConnectionLimits::new(1_000, DEFAULT_MAX_CONNECTIONS_PER_IP);
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let mut held: Vec<_> = (0..DEFAULT_MAX_CONNECTIONS_PER_IP)
             .map(|i| limits.acquire(ip(&format!("2001:db8::{i:x}"))).unwrap())
@@ -152,7 +209,15 @@ mod tests {
         held.pop();
         assert!(limits.acquire(ip("2001:db8::ffff")).is_ok());
         drop(held);
-        assert_eq!(limits.total.available_permits(), DEFAULT_MAX_CONNECTIONS as usize);
+        assert_eq!(limits.total.available_permits(), 1_000);
+    }
+
+    #[test]
+    fn open_files_limit_connections() {
+        assert_eq!(connections_for(Some(1_024)), 462);
+        assert_eq!(connections_for(Some(10)), 1);
+        assert_eq!(connections_for(None), u32::MAX);
+        assert_eq!(connections_for(Some(u64::MAX)), u32::MAX);
     }
 
     #[test]

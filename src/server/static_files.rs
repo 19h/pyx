@@ -36,6 +36,13 @@ pub struct StaticFileConfig {
     pub prefix: String,
 }
 
+impl StaticFileConfig {
+    /// Tells apart the files that this and other configurations serve
+    pub(crate) fn source_id(&self, path: &str) -> String {
+        format!("{}\0{}\0{}", self.root.display(), self.prefix, path)
+    }
+}
+
 /// What a request path refers to on disk
 enum Found {
     File(OpenFile),

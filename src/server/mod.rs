@@ -8,7 +8,7 @@ pub mod static_files;
 
 use crate::acme::AcmeManager;
 use crate::config::ResolvedConfig;
-use crate::limits::{ConnectionGuard, ConnectionLimits, accept};
+use crate::limits::{self, ConnectionGuard, ConnectionLimits, accept};
 use crate::minify::minify_html_response;
 use crate::middleware::{
     apply_expires, basic_auth_challenge_response, default_security_headers,
@@ -191,8 +191,7 @@ impl Server {
 
         let mut listeners = Vec::new();
         for config in &self.config.listeners {
-            let listener = TcpListener::bind(config.addr)
-                .await
+            let listener = limits::listen(config.addr)
                 .map_err(|e| anyhow::anyhow!("cannot listen on {}: {}", config.addr, e))?;
             listeners.push((listener, config));
         }
@@ -276,7 +275,7 @@ impl Server {
             let guard = match self.limits.acquire(peer_addr.ip()) {
                 Ok(guard) => guard,
                 Err(e) => {
-                    warn!("Rejecting {}: {}", peer_addr, e);
+                    self.limits.log_rejection(peer_addr, e);
                     continue;
                 }
             };
@@ -502,12 +501,17 @@ impl Server {
         let mut response = match self.route_request(&mut request, client) {
             Ok(found) => {
                 let found = route.insert(found);
-                let method = request.method().clone();
-                let response = self.serve_route(request, found, client).await;
                 if found.minify.as_ref().is_some_and(|m| m.html) {
-                    minify_html_response(&method, response).await
+                    let method = request.method().clone();
+                    // Only files have an ETag that is certain to change with the content.
+                    let source = match &found.target {
+                        Target::Files(config) => Some(config.source_id(request.uri().path())),
+                        _ => None,
+                    };
+                    let response = self.serve_route(request, found, client).await;
+                    minify_html_response(&method, response, source).await
                 } else {
-                    response
+                    self.serve_route(request, found, client).await
                 }
             }
             Err(response) => *response,

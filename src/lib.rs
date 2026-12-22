@@ -263,8 +263,22 @@ pub fn run() -> anyhow::Result<()> {
             anyhow::bail!("nothing to do: the configuration has no hosts");
         }
 
+        let open_files = limits::raise_open_files();
+        let supported = limits::connections_for(open_files);
+        if supported < resolved.max_connections {
+            let message = format!(
+                "Accepting up to {supported} connections instead of {}, because the limit for open files is {}",
+                resolved.max_connections, open_files.unwrap_or_default()
+            );
+            // Nobody asked for the default.
+            if resolved.max_connections == limits::DEFAULT_MAX_CONNECTIONS {
+                info!("{message}");
+            } else {
+                tracing::warn!("{message}");
+            }
+        }
         let limits = std::sync::Arc::new(limits::ConnectionLimits::new(
-            resolved.max_connections,
+            resolved.max_connections.min(supported),
             resolved.max_connections_per_ip,
         ));
 
@@ -376,7 +390,6 @@ fn run_quick_static_server(
     use server::static_files::{StaticFileConfig, serve_static};
     use std::convert::Infallible;
     use std::net::SocketAddr;
-    use tokio::net::TcpListener;
 
     // Resolve directory path
     let root = std::fs::canonicalize(&dir)
@@ -403,7 +416,8 @@ fn run_quick_static_server(
         .build()?;
 
     runtime.block_on(async move {
-        let listener = TcpListener::bind(addr).await?;
+        limits::raise_open_files();
+        let listener = limits::listen(addr)?;
         info!("Listening on http://{}", addr);
 
         let static_config = StaticFileConfig {
@@ -426,20 +440,22 @@ fn run_quick_static_server(
         });
 
         loop {
-            let (stream, remote_addr) = listener.accept().await?;
+            let (stream, remote_addr) = limits::accept(&listener).await;
             let config = std::sync::Arc::clone(&static_config);
 
+            let _ = stream.set_nodelay(true);
             tokio::spawn(async move {
                 let service = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let config = std::sync::Arc::clone(&config);
                     async move {
                         let method = req.method().clone();
+                        let source = config.source_id(req.uri().path());
                         let response = match serve_static(&req, &config).await {
                             Ok(resp) => resp,
                             Err(e) => e.response(),
                         };
                         let response = if minify_html {
-                            minify::minify_html_response(&method, response).await
+                            minify::minify_html_response(&method, response, Some(source)).await
                         } else {
                             response
                         };
@@ -455,10 +471,5 @@ fn run_quick_static_server(
                     }
             });
         }
-
-        #[allow(unreachable_code)]
-        Ok::<_, anyhow::Error>(())
-    })?;
-
-    Ok(())
+    })
 }

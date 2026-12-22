@@ -171,6 +171,8 @@ impl TlsManager {
                 certs: Arc::clone(&self.resolver),
                 fallback_host: listener.fallback_host.clone(),
             }));
+        // Lets clients resume without this server remembering them. Keys change every few hours.
+        config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
         config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         Ok(config)
     }

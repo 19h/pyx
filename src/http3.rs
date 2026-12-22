@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 /// ALPN protocol identifier for HTTP/3
 pub const ALPN_H3: &[u8] = b"h3";
@@ -69,11 +69,9 @@ impl Http3Server {
         for listener in &self.server.config.listeners {
             if let Some(tls_config) = &listener.tls_config {
                 let server_config = self.build_quic_server_config(tls_config)?;
-                let endpoint =
-                    quinn::Endpoint::server(server_config, listener.addr)
-                        .map_err(|e| {
-                            anyhow::anyhow!("cannot listen on {} (UDP): {}", listener.addr, e)
-                        })?;
+                let endpoint = open_endpoint(server_config, listener.addr).map_err(|e| {
+                    anyhow::anyhow!("cannot listen on {} (UDP): {}", listener.addr, e)
+                })?;
                 info!("HTTP/3 listening on {} (UDP)", listener.addr);
                 endpoints.push((listener.addr, endpoint));
             }
@@ -105,7 +103,7 @@ impl Http3Server {
             let guard = match self.server.limits.acquire(peer_addr.ip()) {
                 Ok(guard) => guard,
                 Err(e) => {
-                    warn!("Rejecting {} (UDP): {}", peer_addr, e);
+                    self.server.limits.log_rejection(peer_addr, e);
                     incoming.refuse();
                     continue;
                 }
@@ -240,7 +238,40 @@ impl Http3Server {
     }
 }
 
-/// Body of an HTTP/3 request, checked against its Content-Length
+fn open_endpoint(
+    config: quinn::ServerConfig,
+    addr: SocketAddr,
+) -> std::io::Result<quinn::Endpoint> {
+    let socket = std::net::UdpSocket::bind(addr)?;
+    #[cfg(unix)]
+    {
+        use rustix::net::sockopt;
+        // One socket serves all connections, and a full buffer loses packets, which QUIC takes
+        // for a slow network. The system may allow less.
+        const SIZE: usize = 8 << 20;
+        let _ = sockopt::set_socket_recv_buffer_size(&socket, SIZE);
+        let _ = sockopt::set_socket_send_buffer_size(&socket, SIZE);
+        if let Ok(size) = sockopt::socket_recv_buffer_size(&socket)
+            && size < SIZE {
+                info!(
+                    "The UDP receive buffer is limited to {} KB. For more HTTP/3 throughput, raise \
+                     net.core.rmem_max and net.core.wmem_max to {}",
+                    size / 1024, SIZE
+                );
+            }
+    }
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(config),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
+/// Body of an HTTP/3 request, checked against its Content-Length.
+///
+/// Dropping it tells the client to stop sending. `stop_sending` would panic while a read is
+/// pending.
 struct RequestBody<S>
 where
     S: h3::quic::RecvStream,
@@ -259,7 +290,6 @@ where
 {
     fn finish(&mut self, error: &'static str) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         self.done = true;
-        self.stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
         Poll::Ready(Some(Err(error.into())))
     }
 }
@@ -320,18 +350,6 @@ where
         match self.remaining {
             Some(remaining) => SizeHint::with_exact(remaining + held),
             None => SizeHint::default(),
-        }
-    }
-}
-
-impl<S> Drop for RequestBody<S>
-where
-    S: h3::quic::RecvStream,
-{
-    fn drop(&mut self) {
-        if !self.done {
-            // The response does not need the rest of the body.
-            self.stream.stop_sending(h3::error::Code::H3_NO_ERROR);
         }
     }
 }

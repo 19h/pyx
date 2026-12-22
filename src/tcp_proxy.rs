@@ -334,8 +334,7 @@ impl TcpProxy {
 
     /// Open the listening socket
     pub async fn bind(&self) -> anyhow::Result<TcpListener> {
-        TcpListener::bind(self.addr)
-            .await
+        crate::limits::listen(self.addr)
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {}", self.addr, e))
     }
 
