@@ -2,7 +2,7 @@
 
 use crate::config::{
     BackendConfig, BasicAuthConfig, Config, CongestionControl, HeaderValue, HealthConfig, HostConfig, ListenConfig,
-    ListenerType, OnOff, PathConfig, SslConfig, SslSessionResumption, TcpTlsConfig,
+    ListenerType, ListingStyleConfig, OnOff, PathConfig, SslConfig, SslSessionResumption, TcpTlsConfig,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -68,6 +68,7 @@ enum FieldId {
     GlobalPidFile,
     GlobalNumThreads,
     GlobalFileSendGzip,
+    GlobalListingStyle,
     GlobalCompress,
     GlobalLimitRequestBody,
     GlobalMaxConnections,
@@ -127,6 +128,7 @@ enum FieldId {
     HostHealthIoTimeout(String),
     HostHealthSigmaThreshold(String),
     HostHealthLatencyAware(String),
+    HostListingStyle(String),
     HostBasicAuthEnabled(String),
     HostBasicAuthRealm(String),
     HostBasicAuthUsers(String),
@@ -136,6 +138,7 @@ enum FieldId {
     PathFileDir(String, String),
     PathFileIndex(String, String),
     PathFileDirlisting(String, String),
+    PathListingStyle(String, String),
     PathProxyReverseUrl(String, String),
     PathProxyPreserveHost(String, String),
     PathBasicAuthEnabled(String, String),
@@ -834,6 +837,13 @@ impl MenuApp {
             FieldId::GlobalPidFile => opt_path(&self.config.pid_file),
             FieldId::GlobalNumThreads => self.config.num_threads.to_string(),
             FieldId::GlobalFileSendGzip => onoff(self.config.file_send_gzip),
+            FieldId::GlobalListingStyle => listing_style(&self.config.file_dirlisting_style),
+            FieldId::HostListingStyle(host) => {
+                listing_style(&get_host(&self.config, host).file_dirlisting_style)
+            }
+            FieldId::PathListingStyle(host, path) => {
+                listing_style(&get_path(&self.config, host, path).file_dirlisting_style)
+            }
             FieldId::GlobalCompress => onoff(self.config.compress),
             FieldId::GlobalLimitRequestBody => self.config.limit_request_body.to_string(),
             FieldId::GlobalMaxConnections => self.config.max_connections.to_string(),
@@ -1054,6 +1064,17 @@ impl MenuApp {
     fn set_field(&mut self, field: FieldId, value: String) -> Result<(), String> {
         match field {
             FieldId::GlobalUser => self.config.user = none_if_empty(value),
+            FieldId::GlobalListingStyle => {
+                self.config.file_dirlisting_style = parse_listing_style(&value)?
+            }
+            FieldId::HostListingStyle(host) => {
+                let style = parse_listing_style(&value)?;
+                ensure_host(&mut self.config, &host).file_dirlisting_style = style;
+            }
+            FieldId::PathListingStyle(host, path) => {
+                let style = parse_listing_style(&value)?;
+                ensure_path(ensure_host(&mut self.config, &host), &path).file_dirlisting_style = style;
+            }
             FieldId::GlobalAccessLog => self.config.access_log = PathBuf::from(value),
             FieldId::GlobalErrorLog => self.config.error_log = PathBuf::from(value),
             FieldId::GlobalPidFile => {
@@ -1561,6 +1582,14 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
     push_field(
         &mut items,
         1,
+        "file.dirlisting.style",
+        "halves, axis, lattice, mosaic or months; or per folder: {/a: axis, /b/c: mosaic}.",
+        FieldId::GlobalListingStyle,
+        config,
+    );
+    push_field(
+        &mut items,
+        1,
         "compress",
         "Enable response compression.",
         FieldId::GlobalCompress,
@@ -2041,6 +2070,14 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
             push_field(
                 &mut items,
                 4,
+                "file.dirlisting.style",
+                "halves, axis, lattice, mosaic or months; or per folder: {/a: axis, /b/c: mosaic}.",
+                FieldId::PathListingStyle(host_name.clone(), path_name.clone()),
+                config,
+            );
+            push_field(
+                &mut items,
+                4,
                 "proxy.reverse.url",
                 "Reverse proxy upstream URL.",
                 FieldId::PathProxyReverseUrl(host_name.clone(), path_name.clone()),
@@ -2237,6 +2274,14 @@ fn build_items(config: &Config) -> Vec<MenuItem> {
             "health.latency-aware",
             "Enable latency-aware weighting.",
             FieldId::HostHealthLatencyAware(host_name.clone()),
+            config,
+        );
+        push_field(
+            &mut items,
+            2,
+            "file.dirlisting.style",
+            "halves, axis, lattice, mosaic or months; or per folder: {/a: axis, /b/c: mosaic}.",
+            FieldId::HostListingStyle(host_name.clone()),
             config,
         );
         push_field(
@@ -2627,6 +2672,7 @@ static EMPTY_PATH: PathConfig = PathConfig {
     file_dir: None,
     file_index: None,
     file_dirlisting: OnOff::Off,
+    file_dirlisting_style: None,
     proxy_reverse_url: None,
     proxy_preserve_host: None,
     basic_auth: None,
@@ -2652,6 +2698,7 @@ fn default_host() -> HostConfig {
         backends: Vec::new(),
         health: None,
         tls: None,
+        file_dirlisting_style: None,
         basic_auth: None,
         header_set: HeaderValue::default(),
         header_setifempty: HeaderValue::default(),
@@ -2933,6 +2980,26 @@ fn parse_onoff(value: &str) -> Result<OnOff, String> {
     }
 }
 
+/// As YAML on one line, which [`parse_listing_style`] reads
+fn listing_style(value: &Option<ListingStyleConfig>) -> String {
+    match value {
+        None => String::new(),
+        Some(ListingStyleConfig::All(style)) => style.name().to_string(),
+        Some(ListingStyleConfig::PerFolder(folders)) => {
+            let quote = |path: &String| format!("'{}'", path.replace('\'', "''"));
+            let folders = folders.iter().map(|(path, style)| format!("{}: {}", quote(path), style.name()));
+            format!("{{{}}}", folders.collect::<Vec<_>>().join(", "))
+        }
+    }
+}
+
+fn parse_listing_style(value: &str) -> Result<Option<ListingStyleConfig>, String> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_yaml::from_str(value).map(Some).map_err(|e| e.to_string())
+}
+
 fn opt_string(value: &Option<String>) -> String {
     value.clone().unwrap_or_default()
 }
@@ -2987,6 +3054,18 @@ mod tests {
 
     fn test_config() -> Config {
         serde_yaml::from_str("hosts: {}\n").unwrap()
+    }
+
+    #[test]
+    fn listing_styles_survive_editing() {
+        for text in ["", "axis", "{'/a b/it''s': mosaic, '/x: y': months}"] {
+            assert_eq!(listing_style(&parse_listing_style(text).unwrap()), text);
+        }
+        assert!(parse_listing_style("round").unwrap_err().contains("halves, axis"));
+        let mut config = test_config();
+        config.file_dirlisting_style = parse_listing_style("{/a: axis}").unwrap();
+        let saved: Config = serde_yaml::from_str(&serialize_config(&config).unwrap()).unwrap();
+        assert_eq!(saved.file_dirlisting_style, config.file_dirlisting_style);
     }
 
     #[test]

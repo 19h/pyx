@@ -21,20 +21,35 @@ fn unescape(s: &str) -> String {
         .replace("&#39;", "'").replace("&#96;", "`").replace("&amp;", "&")
 }
 
-/// (class, href, visible name) of each entry.
+const STYLES: [&str; 5] = ["halves", "axis", "lattice", "mosaic", "months"];
+
+/// Link to the parent folder
+fn parent_link(html: &str) -> Option<String> {
+    let before = html.split_once("\" rel=\"up\"")?.0;
+    Some(unescape(before.rsplit_once("href=\"")?.1))
+}
+
+/// (class, link to the file or folder itself, visible name) of each entry.
 fn entries(html: &str) -> Vec<(String, String, String)> {
-    html.split("<a href=\"").skip(1).filter_map(|a| {
-        let (href, rest) = a.split_once('"')?;
+    let links: Vec<_> = html.split("<a href=\"").skip(1).filter_map(|a| a.split_once('"')).collect();
+    links.iter().enumerate().filter_map(|(i, (href, rest))| {
         let class = rest.split_once("class=\"")?.1.split('"').next()?;
         class.starts_with("entry").then(|| {
             let name = rest.split_once("class=\"name\">").unwrap().1.split("</span>").next().unwrap();
+            // The link to a preview is followed by the one to the file.
+            let href = if href.starts_with('?') {
+                assert!(links[i + 1].1.starts_with(" class=\"raw"), "{href}");
+                links[i + 1].0
+            } else {
+                href
+            };
             (class.to_string(), unescape(href), unescape(name))
         })
     }).collect()
 }
 
 fn names(html: &str) -> Vec<String> {
-    entries(html).into_iter().filter(|e| !e.0.contains("parent")).map(|e| e.2).collect()
+    entries(html).into_iter().map(|e| e.2).collect()
 }
 
 fn hostile_names() -> Vec<String> {
@@ -49,7 +64,8 @@ fn hostile_names() -> Vec<String> {
 
 #[test]
 fn crawl_every_link_matches_disk() {
-    for prefix in ["/", "/files", "/files/"] {
+    for (prefix, style) in [("/", 0), ("/files", 1), ("/files/", 2), ("/", 3), ("/", 4)] {
+        let style = STYLES[style];
         let tree = Tree::new(&[]);
         for (i, n) in hostile_names().iter().enumerate() {
             tree.file(n, format!("content {i}").as_bytes());
@@ -60,15 +76,15 @@ fn crawl_every_link_matches_disk() {
         let mut queue = vec![(format!("{}/", prefix.trim_end_matches('/')), tree.path().to_path_buf())];
         let mut files = 0;
         while let Some((url, dir)) = queue.pop() {
-            let page = get(port, &url);
+            let page = get(port, &format!("{}?style={style}", url.split('?').next().unwrap()));
             assert_eq!(page.status, 200, "{url}");
             let listed = entries(&page.text());
             let on_disk = std::fs::read_dir(&dir).unwrap()
                 .filter(|e| !e.as_ref().unwrap().file_name().as_bytes().starts_with(b".")).count();
-            assert_eq!(listed.iter().filter(|e| !e.0.contains("parent")).count(), on_disk, "{url}");
+            assert_eq!(listed.len(), on_disk, "{url}");
             for (class, href, name) in listed {
-                if class.contains("parent") { continue; }
-                assert!(href.is_ascii() && !href.contains([' ', '#', '?', '\'', '"', '<']), "{href}");
+                let path = href.split('?').next().unwrap();
+                assert!(href.is_ascii() && !path.contains([' ', '#', '\'', '"', '<']), "{href}");
                 let disk = dir.join(&name);
                 if class.contains("dir") {
                     queue.push((href, disk));
@@ -92,11 +108,12 @@ fn hostile_names_and_paths_add_no_markup() {
     let port = free_port();
     let _pyx = Pyx::start(&site(&tree, port, "/"), &[port]);
     let enc: String = format!("{evil}-d").bytes().map(|b| format!("%{b:02X}")).collect();
-    for t in ["/".to_string(), format!("/{enc}/"), "/?sort=%22%3E%3Cimg%3E&dir='%3Cimg".into()] {
+    for t in ["/".to_string(), format!("/{enc}/"), "/?sort=%22%3E%3Cimg%3E&dir='%3Cimg".into(),
+        "/?q=%22%3E%3Cimg&month=%22%3E%3Cimg&style=%3Cimg&view=%22%3E%3Cimg".into()] {
         let r = get(port, &t);
         assert_eq!(r.status, 200, "{t}");
         assert!(!r.text().contains("<img"), "{t}");
-        assert_eq!(r.text().matches("<script").count(), 1, "{t}");
+        assert!(!r.text().contains("<script"), "{t}");
     }
 }
 
@@ -122,7 +139,7 @@ fn sorting_covers_every_key_and_direction() {
 }
 
 fn parent(port: u16, url: &str) -> Option<String> {
-    entries(&get(port, url).text()).into_iter().find(|e| e.0.contains("parent")).map(|e| e.1)
+    parent_link(&get(port, url).text())
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //!
 //! This module handles parsing and representing h2o-compatible configuration.
 
+use crate::request_path::MatchKey;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
@@ -214,6 +215,10 @@ pub struct Config {
     /// Global file.send-gzip setting
     #[serde(default, rename = "file.send-gzip")]
     pub file_send_gzip: OnOff,
+
+    /// Look of directory listings, unless a host or path sets its own
+    #[serde(default, rename = "file.dirlisting.style")]
+    pub file_dirlisting_style: Option<ListingStyleConfig>,
 
     /// Global compress setting
     #[serde(default)]
@@ -484,6 +489,120 @@ fn default_letsencrypt_check_interval_seconds() -> u64 {
     12 * 60 * 60
 }
 
+/// Look of a directory listing
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListingStyle {
+    /// A list and a preview, side by side
+    #[default]
+    Halves,
+    /// Names and details on both sides of a line
+    Axis,
+    /// Square cells, with thumbnails
+    Lattice,
+    /// Tiles that grow with the size
+    Mosaic,
+    /// Files by the month of their last change
+    Months,
+}
+
+impl ListingStyle {
+    pub const ALL: [Self; 5] = [Self::Halves, Self::Axis, Self::Lattice, Self::Mosaic, Self::Months];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Halves => "halves",
+            Self::Axis => "axis",
+            Self::Lattice => "lattice",
+            Self::Mosaic => "mosaic",
+            Self::Months => "months",
+        }
+    }
+}
+
+impl std::str::FromStr for ListingStyle {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name)).ok_or_else(|| {
+            let names = Self::ALL.map(Self::name).join(", ");
+            format!("unknown listing style {name:?}, expected one of: {names}")
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ListingStyle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for ListingStyle {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+/// `file.dirlisting.style`: one style, or a map from URL paths to styles. A path stands for
+/// that folder and everything below it, and the longest match wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ListingStyleConfig {
+    All(ListingStyle),
+    PerFolder(IndexMap<String, ListingStyle>),
+}
+
+impl<'de> Deserialize<'de> for ListingStyleConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StyleVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StyleVisitor {
+            type Value = ListingStyleConfig;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a listing style, or a map from paths to listing styles")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                value.parse().map(ListingStyleConfig::All).map_err(E::custom)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                IndexMap::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(ListingStyleConfig::PerFolder)
+            }
+        }
+
+        deserializer.deserialize_any(StyleVisitor)
+    }
+}
+
+/// The settings that apply to a path, most specific first
+fn listing_styles(
+    context: &str,
+    route: &str,
+    path: &PathConfig,
+    host: &HostConfig,
+    config: &Config,
+) -> anyhow::Result<Vec<ListingStyleConfig>> {
+    let levels = [&path.file_dirlisting_style, &host.file_dirlisting_style, &config.file_dirlisting_style];
+    let levels: Vec<_> = levels.into_iter().flatten().cloned().collect();
+    for level in &levels {
+        let ListingStyleConfig::PerFolder(folders) = level else { continue };
+        for folder in folders.keys() {
+            if crate::request_path::normalize(folder).is_err() {
+                anyhow::bail!("{context}: file.dirlisting.style: {folder:?} is not a path like /folder");
+            }
+        }
+    }
+    if let Some(ListingStyleConfig::PerFolder(folders)) = &path.file_dirlisting_style {
+        let route = MatchKey::new(route);
+        if let Some(folder) = folders.keys().find(|f| !route.covers(&MatchKey::new(f))) {
+            anyhow::bail!("{context}: file.dirlisting.style: {folder:?} is not below this path");
+        }
+    }
+    Ok(levels)
+}
+
 /// ON/OFF toggle
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnOff {
@@ -741,6 +860,10 @@ pub struct HostConfig {
     #[serde(default)]
     pub tls: Option<TcpTlsConfig>,
 
+    /// Look of directory listings, unless a path sets its own
+    #[serde(default, rename = "file.dirlisting.style")]
+    pub file_dirlisting_style: Option<ListingStyleConfig>,
+
     /// Host-level HTTP Basic authentication settings
     #[serde(default, rename = "basic-auth")]
     pub basic_auth: Option<BasicAuthConfig>,
@@ -794,6 +917,10 @@ pub struct PathConfig {
     /// Enable directory listing when no index file found
     #[serde(default, rename = "file.dirlisting")]
     pub file_dirlisting: OnOff,
+
+    /// Look of directory listings, for all of them or per folder
+    #[serde(default, rename = "file.dirlisting.style")]
+    pub file_dirlisting_style: Option<ListingStyleConfig>,
 
     /// Reverse proxy URL
     #[serde(default, rename = "proxy.reverse.url")]
@@ -1039,6 +1166,8 @@ pub enum RouteAction {
         index: Vec<String>,
         send_gzip: bool,
         dirlisting: bool,
+        /// Most specific setting first
+        listing_styles: Vec<ListingStyleConfig>,
     },
     Proxy {
         upstream: String,
@@ -1448,6 +1577,7 @@ impl Config {
                             .unwrap_or_else(|| vec!["index.html".to_string()]),
                         send_gzip: self.file_send_gzip.is_on(),
                         dirlisting: path_config.file_dirlisting.is_on(),
+                        listing_styles: listing_styles(&context, path, path_config, host_config, self)?,
                     }
                 } else if let Some(upstream) = &path_config.proxy_reverse_url {
                     check_upstream(upstream).map_err(|e| anyhow::anyhow!("{context}: {e}"))?;

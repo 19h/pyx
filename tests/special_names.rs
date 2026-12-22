@@ -193,14 +193,12 @@ async fn redirects_keep_name_and_query() {
     }
 }
 
-fn links(html: &str) -> Vec<(bool, String)> {
-    html.split("<a href=\"")
-        .skip(1)
-        .filter_map(|a| {
-            let (href, rest) = a.split_once("\" class=\"entry ")?;
-            Some((rest.starts_with("parent"), href.to_string()))
-        })
-        .collect()
+/// Direct links to the entries of a listing
+fn links(html: &str) -> Vec<String> {
+    let all: Vec<_> = html.split("<a href=\"").skip(1).filter_map(|a| a.split_once("\" class=\"")).collect();
+    let entries = all.iter().enumerate().filter(|(_, (_, rest))| rest.starts_with("entry "));
+    // The link to a preview is followed by the one to the file.
+    entries.map(|(i, (href, _))| if href.starts_with('?') { all[i + 1].0 } else { href }.to_string()).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -214,14 +212,14 @@ async fn listing_and_parent_links_work() {
         let client = site.client(protocol).await;
         let top = client.get("/").await.text();
         let mut seen = std::collections::HashSet::new();
-        for (parent, folder) in links(&top) {
-            assert!(!parent);
-            let inner = links(&client.get(&folder).await.text());
-            assert_eq!(inner.len(), 2, "{folder}");
-            assert_eq!(inner[0], (true, "/".to_string()));
+        for folder in links(&top) {
+            let page = client.get(&folder).await.text();
+            assert!(page.contains("<a href=\"/\" rel=\"up\">"), "{folder}");
+            let inner = links(&page);
+            assert_eq!(inner.len(), 1, "{folder}");
             // The file has the name of its folder.
-            assert_eq!(inner[1].1, format!("{folder}{}", folder.trim_matches('/')));
-            seen.insert(client.get(&inner[1].1).await.text().parse::<usize>().unwrap());
+            assert_eq!(inner[0], format!("{folder}{}", folder.trim_matches('/')));
+            seen.insert(client.get(&inner[0]).await.text().parse::<usize>().unwrap());
         }
         assert_eq!(seen.len(), special_names().len(), "{protocol:?}");
     }
@@ -290,7 +288,7 @@ async fn route_patterns_and_directories() {
                 }
             }
             let listing = client.get(&format!("/enc/{}/", encode(name.as_bytes()))).await.text();
-            let link = links(&listing).pop().unwrap().1;
+            let link = links(&listing).pop().unwrap();
             wanted.push((link, 200, format!("{i}").into_bytes()));
         }
         expect_all(&client, wanted).await;
@@ -406,9 +404,9 @@ fn any_visible_name_is_listed_and_served() {
             for client in &clients {
                 let url = format!("/{}/", encode(&folder));
                 let listed = links(&client.get(&url).await.text());
-                prop_assert_eq!(listed.len(), 2);
-                let reply = client.get(&listed[1].1).await;
-                prop_assert_eq!((reply.status, &reply.body), (200, &name), "{}", &listed[1].1);
+                prop_assert_eq!(listed.len(), 1);
+                let reply = client.get(&listed[0]).await;
+                prop_assert_eq!((reply.status, &reply.body), (200, &name), "{}", &listed[0]);
             }
             Ok(())
         })?;

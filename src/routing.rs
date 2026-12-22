@@ -10,6 +10,7 @@ use crate::config::{
 };
 use crate::middleware::CompiledHeaders;
 use crate::proxy::Upstream;
+use crate::server::listing::ListingStyles;
 use crate::server::static_files::StaticFileConfig;
 use crate::request_path::MatchKey;
 use ahash::AHashMap;
@@ -42,10 +43,18 @@ impl RouteMatcher {
             .iter()
             .map(|r| {
                 let headers = host.headers.merge_with(&r.headers);
+                let key = MatchKey::new(&r.path).into_owned();
+                let mut target = Target::new(r);
+                if let Target::Files(config) = &mut target {
+                    let others = host.routes.iter().map(|other| MatchKey::new(&other.path).into_owned());
+                    config.nested = others
+                        .filter(|other| key.covers(other) && other.specificity() > key.specificity())
+                        .collect();
+                }
                 RouteEntry {
-                    key: MatchKey::new(&r.path).into_owned(),
+                    key,
                     result: Arc::new(MatchResult {
-                        target: Target::new(r),
+                        target,
                         response_headers: CompiledHeaders::from(&global.merge_with(&headers)),
                         request_headers: CompiledHeaders::from(&r.proxy_headers),
                         action: r.action.clone(),
@@ -104,12 +113,14 @@ impl Target {
                 Self::Redirect { url: url.clone(), status: *status }
             }
             RouteAction::Status => Self::Status,
-            RouteAction::StaticFiles { dir, index, send_gzip, dirlisting } => {
+            RouteAction::StaticFiles { dir, index, send_gzip, dirlisting, listing_styles } => {
                 Self::Files(StaticFileConfig {
                     root: dir.clone(),
                     index: index.clone(),
                     send_gzip: *send_gzip,
                     dirlisting: *dirlisting,
+                    styles: ListingStyles::new(listing_styles),
+                    nested: Vec::new(),
                     prefix: route.path.clone(),
                 })
             }
@@ -390,6 +401,7 @@ mod tests {
                         index: vec!["index.html".to_string()],
                         send_gzip: true,
                         dirlisting: false,
+                        listing_styles: Vec::new(),
                     },
                     headers: HeaderRules::default(),
                     proxy_headers: HeaderRules::default(),
@@ -544,6 +556,7 @@ mod tests {
                         index: vec![],
                         send_gzip: false,
                         dirlisting: true,
+                        listing_styles: Vec::new(),
                     },
                     headers: HeaderRules::default(),
                     proxy_headers: HeaderRules::default(),
@@ -974,6 +987,7 @@ mod tests {
                     index: vec!["index.html".to_string(), "index.htm".to_string()],
                     send_gzip: true,
                     dirlisting: false,
+                    listing_styles: Vec::new(),
                 },
                 headers: HeaderRules::default(),
                 proxy_headers: HeaderRules::default(),
@@ -1389,6 +1403,7 @@ mod tests {
                             index: vec![],
                             send_gzip: false,
                             dirlisting: false,
+                            listing_styles: Vec::new(),
                         },
                         headers: HeaderRules::default(),
                         proxy_headers: HeaderRules::default(),

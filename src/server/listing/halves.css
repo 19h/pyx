@@ -1,0 +1,14 @@
+.r{height:100vh;min-height:560px;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:64px minmax(0,1fr) 64px}
+.r>*{border-bottom:1px solid var(--line)}.r>:nth-child(odd){border-right:1px solid var(--line)}.r>.ft{border-bottom:0}
+.ls{overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.c{display:grid;grid-template-columns:minmax(0,1fr) 80px 124px;gap:0 20px;align-items:center;height:40px;padding:0 32px}.c>:nth-child(n+2){text-align:right;color:var(--dim)}
+.c .entry{display:flex;align-items:center;gap:20px}.row{scroll-margin:30vh 0}
+.th{position:sticky;top:0;z-index:2;background:var(--bg);height:48px}.th a{color:var(--dim);line-height:48px}.th a:first-child{padding-left:29px}.r .th a:hover,.r .th [aria-current]{color:var(--hi)}
+.row:hover,.row.cur,.row:target{background:var(--up)}.row.cur{box-shadow:inset 1px 0 var(--hi)}.row:hover .name,.row.cur .name{color:var(--hi)}
+.pv{display:grid;grid-template-rows:minmax(0,1fr) auto;padding:32px;gap:32px;overflow:hidden}
+.st{display:grid;place-items:center;grid-template:minmax(0,1fr)/minmax(0,1fr);overflow:hidden}.st>*{max-width:100%;max-height:100%}.st .pre{width:100%;overflow:auto;align-self:start}
+.bx{width:180px;height:180px;border:1px solid #3a3a40}.bx.full{background:#131315}
+.fx{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 20px}.fx h2{color:var(--hi);grid-column:1/-1;font-size:20px;line-height:28px;margin-bottom:12px}
+.ft{display:grid;grid-template-columns:1fr 1fr}.ft>*{line-height:64px;text-align:center}.ft>:first-child{border-right:1px solid var(--line)}.r .ft a:hover{background:var(--hi);color:#0a0a0b}.x{display:none}
+@media(max-width:820px){.r{grid-template-columns:1fr;grid-template-rows:64px 64px minmax(0,1fr) 64px}.r>:nth-child(odd){border-right:0}.pv,.act{display:none}.c{padding:0 20px;grid-template-columns:minmax(0,1fr) 80px}.c>:nth-child(3){display:none}.row{height:44px}
+.open .pv{display:grid;position:fixed;z-index:3;inset:0 0 64px;background:var(--bg);padding:20px}.open .act{display:grid;position:fixed;z-index:3;inset:auto 0 0;height:65px;background:var(--bg);border-top:1px solid var(--line);grid-template-columns:repeat(3,1fr)}.x{display:block;border-left:1px solid var(--line)}}

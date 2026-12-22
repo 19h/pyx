@@ -5,6 +5,7 @@
 
 pub(crate) mod executor;
 mod file_io;
+pub mod listing;
 pub mod static_files;
 
 use crate::acme::AcmeManager;

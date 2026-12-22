@@ -89,6 +89,10 @@ struct Args {
     /// Enable HTML minification in quick static server mode
     #[arg(long = "minify-html")]
     minify_html: bool,
+
+    /// Look of listings in quick static server mode: halves, axis, lattice, mosaic or months
+    #[arg(long, default_value = "halves")]
+    listing_style: config::ListingStyle,
 }
 
 #[derive(Subcommand, Debug)]
@@ -209,7 +213,7 @@ pub fn run() -> anyhow::Result<()> {
 
     // Quick static server mode
     if let Some(serve_dir) = args.serve_dir {
-        return run_quick_static_server(serve_dir, args.port, args.workers, args.minify_html);
+        return run_quick_static_server(serve_dir, args.port, args.workers, args.minify_html, args.listing_style);
     }
 
     // Load configuration
@@ -387,11 +391,13 @@ fn run_quick_static_server(
     port: u16,
     workers: usize,
     minify_html: bool,
+    listing_style: config::ListingStyle,
 ) -> anyhow::Result<()> {
     use http::Request;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
+    use server::listing::ListingStyles;
     use server::static_files::{StaticFileConfig, serve_static};
     use std::convert::Infallible;
     use std::net::SocketAddr;
@@ -430,6 +436,8 @@ fn run_quick_static_server(
             index: vec!["index.html".to_string(), "index.htm".to_string()],
             send_gzip: true,
             dirlisting: true,
+            styles: ListingStyles::new(&[config::ListingStyleConfig::All(listing_style)]),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
         let static_config = std::sync::Arc::new(static_config);

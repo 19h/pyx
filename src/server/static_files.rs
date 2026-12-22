@@ -2,16 +2,18 @@
 //!
 //! This module handles serving static files with:
 //! - Directory indexing
-//! - Directory listing with beautiful flat design
+//! - Directory listings
 //! - Gzip pre-compressed file serving (file.gz)
 //! - Proper MIME type detection
 //! - Range request support
 //! - Conditional requests (If-None-Match, If-Modified-Since, If-Range)
 
-use crate::request_path::{decode, strip_route};
+use crate::request_path::{MatchKey, decode, strip_route};
+use crate::routing::{request_host, split_host};
 #[cfg(target_os = "linux")]
 use crate::server::file_io::CachedDir;
 use crate::server::file_io::{FileBody, NotCached};
+use crate::server::listing::{self, Directory, ListingStyles};
 use crate::{Body, full_body};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -32,11 +34,22 @@ pub struct StaticFileConfig {
     pub send_gzip: bool,
     /// Whether to show directory listing when no index file
     pub dirlisting: bool,
+    /// How listings look
+    pub styles: ListingStyles,
+    /// Patterns of other routes below this one
+    pub nested: Vec<MatchKey<'static>>,
     /// The matched route prefix to strip from request path
     pub prefix: String,
 }
 
 impl StaticFileConfig {
+    /// Whether a path below this route is not covered by a more specific one, which could have
+    /// other rules
+    pub(crate) fn serves(&self, path: &str) -> bool {
+        let path = MatchKey::new(path);
+        !self.nested.iter().any(|route| route.covers(&path))
+    }
+
     /// Tells apart the files that this and other configurations serve
     pub(crate) fn source_id(&self, path: &str) -> String {
         format!("{}\0{}\0{}", self.root.display(), self.prefix, path)
@@ -46,7 +59,7 @@ impl StaticFileConfig {
 /// What a request path refers to on disk
 enum Found {
     File(OpenFile),
-    Listing(Vec<DirEntry>),
+    Listing(Directory),
     /// A directory requested without a final slash, which would break relative links
     NeedsSlash,
 }
@@ -87,12 +100,22 @@ pub async fn serve_static<B>(
 
     match found {
         Found::File(file) => serve_file(request, file).await,
-        Found::Listing(entries) => {
+        Found::Listing(directory) => {
             let (uri, is_head) = (request.uri().clone(), request.method() == Method::HEAD);
-            // Sorting and rendering thousands of entries takes a while.
-            tokio::task::spawn_blocking(move || directory_listing(&uri, is_head, entries))
-                .await
-                .map_err(|e| StaticFileError::IoError(e.to_string()))
+            let site = split_host(request_host(&uri, request.headers()).unwrap_or_default()).0;
+            let config = config.clone();
+            // Rendering thousands of entries takes a while, and previews are read from disk.
+            let page = tokio::task::spawn_blocking(move || {
+                listing::render(&listing::Request { uri: &uri, site: &site }, &config, directory)
+            })
+            .await
+            .map_err(|e| StaticFileError::IoError(e.to_string()))?;
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CONTENT_LENGTH, page.len())
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(full_body(if is_head { String::new() } else { page }))
+                .unwrap())
         }
         Found::NeedsSlash => {
             // Re-encoded, so that "//host" or "/\\host" cannot point to another site
@@ -137,7 +160,7 @@ fn locate(
         return open_file(&root, &index, config.send_gzip, wants_gzip).map(Found::File);
     }
     if config.dirlisting {
-        return Ok(Found::Listing(read_directory(&root, &path)?));
+        return Ok(Found::Listing(Directory::read(root, path)?));
     }
     Err(StaticFileError::NotFound)
 }
@@ -148,7 +171,7 @@ fn canonical_root(root: &Path) -> Result<PathBuf, StaticFileError> {
 }
 
 /// Follow symlinks; None unless the result is a regular file inside `root`.
-fn regular_file_in(root: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn regular_file_in(root: &Path, path: &Path) -> Option<PathBuf> {
     let path = fs::canonicalize(path).ok()?;
     // Opening a pipe or device could block forever
     (path.starts_with(root) && fs::metadata(&path).ok()?.is_file()).then_some(path)
@@ -443,309 +466,9 @@ pub fn fuzz_range(header: &str, size: u64) {
     }
 }
 
-/// Directory entry for listing
-struct DirEntry {
-    name: OsString,
-    is_dir: bool,
-    size: u64,
-    modified: Option<u64>,
-}
-
 /// Whether a name is hidden: not listed and not served
-fn is_hidden(name: &[u8]) -> bool {
+pub(crate) fn is_hidden(name: &[u8]) -> bool {
     name.starts_with(b".") && name != b".well-known"
-}
-
-/// Read the entries that can be opened through this server. Blocking.
-fn read_directory(root: &Path, dir: &Path) -> Result<Vec<DirEntry>, StaticFileError> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.as_encoded_bytes().starts_with(b".") {
-            continue;
-        }
-        let path = entry.path();
-        let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
-        if is_link && !fs::canonicalize(&path).is_ok_and(|p| p.starts_with(root)) {
-            continue; // Broken, or leaves the root
-        }
-        // Follows links; fails if the entry has just been deleted
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_dir() && !metadata.is_file() {
-            continue;
-        }
-        entries.push(DirEntry {
-            name,
-            is_dir: metadata.is_dir(),
-            size: metadata.len(),
-            modified: metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()),
-        });
-    }
-    Ok(entries)
-}
-
-/// Generate a beautiful directory listing page
-fn directory_listing(uri: &http::Uri, is_head: bool, mut entries: Vec<DirEntry>) -> Response<Body> {
-    // Get sort parameter from query string
-    let query = uri.query().unwrap_or("");
-    let (sort_by, sort_dir) = parse_sort_params(query);
-
-    // Sort entries: directories first, then by selected criteria
-    entries.sort_by(|a, b| {
-        match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => {
-                let cmp = match sort_by {
-                    SortBy::Name => {
-                        let key = |e: &DirEntry| e.name.to_string_lossy().to_lowercase();
-                        key(a).cmp(&key(b))
-                    }
-                    SortBy::Size => a.size.cmp(&b.size),
-                    SortBy::Modified => a.modified.cmp(&b.modified),
-                };
-                if sort_dir == SortDir::Desc { cmp.reverse() } else { cmp }
-            }
-        }
-    });
-
-    let html = render_directory_html(uri.path(), &entries, sort_by, sort_dir);
-    let length = html.len();
-    let body = if is_head {
-        full_body("")
-    } else {
-        full_body(html)
-    };
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CONTENT_LENGTH, length)
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(body)
-        .unwrap()
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum SortBy { Name, Size, Modified }
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum SortDir { Asc, Desc }
-
-fn parse_sort_params(query: &str) -> (SortBy, SortDir) {
-    let mut sort_by = SortBy::Name;
-    let mut sort_dir = SortDir::Asc;
-
-    for pair in query.split('&') {
-        if let Some((key, value)) = pair.split_once('=') {
-            match key {
-                "sort" => sort_by = match value {
-                    "size" => SortBy::Size,
-                    "modified" => SortBy::Modified,
-                    _ => SortBy::Name,
-                },
-                "dir" => sort_dir = match value {
-                    "desc" => SortDir::Desc,
-                    _ => SortDir::Asc,
-                },
-                _ => {}
-            }
-        }
-    }
-    (sort_by, sort_dir)
-}
-
-fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} B", bytes)
-    }
-}
-
-fn format_time(secs: u64) -> String {
-    i64::try_from(secs)
-        .ok()
-        .and_then(|secs| time::OffsetDateTime::from_unix_timestamp(secs).ok())
-        .map(|t| {
-            format!(
-                "{}-{:02}-{:02} {:02}:{:02}",
-                t.year(),
-                u8::from(t.month()),
-                t.day(),
-                t.hour(),
-                t.minute()
-            )
-        })
-        .unwrap_or_else(|| "-".to_string())
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;") // escape single quote
-        .replace('`', "&#96;")  // escape backtick
-}
-
-fn render_directory_html(path: &str, entries: &[DirEntry], sort_by: SortBy, sort_dir: SortDir) -> String {
-    // Decode the request path (which may be mixed-encoded: `Peter's%20things`
-    // vs `Peter%27s%20things`) into filesystem names, then re-encode every
-    // segment when building hrefs. Using the raw URI as a prefix left
-    // apostrophes/`+`/`&` unencoded; html_escape then turned `'` into `&#39;`,
-    // and the `#` in that entity is a URL fragment terminator.
-    let segments = decode_path_segments(path);
-    let path_display = html_escape(&if segments.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", String::from_utf8_lossy(&segments.join(&b'/')))
-    });
-
-    let parent_link = if !segments.is_empty() {
-        let parent_href = encode_absolute_path(&segments[..segments.len() - 1], true);
-        format!(r#"<a href="{}" class="entry parent"><span class="icon">⬆</span><span class="name">..</span><span class="size"></span><span class="modified"></span></a>"#,
-            html_escape(&parent_href))
-    } else {
-        String::new()
-    };
-
-    // Build entry rows
-    let mut rows = String::new();
-    for entry in entries {
-        let name = entry.name.to_string_lossy();
-        let icon = if entry.is_dir { "📁" } else { get_file_icon(&name) };
-        let mut child_segments = segments.clone();
-        child_segments.push(Cow::Borrowed(entry.name.as_encoded_bytes()));
-        // Percent-encode every segment (RFC 3986), then HTML-escape the href
-        // for the attribute context. The visible name is only HTML-escaped.
-        let href = html_escape(&encode_absolute_path(&child_segments, entry.is_dir));
-        let size = if entry.is_dir { "-".to_string() } else { format_size(entry.size) };
-        let modified = entry.modified.map(format_time).unwrap_or_else(|| "-".to_string());
-        let class = if entry.is_dir { "entry dir" } else { "entry file" };
-
-        rows.push_str(&format!(
-            r#"<a href="{}" class="{}"><span class="icon">{}</span><span class="name">{}</span><span class="size">{}</span><span class="modified">{}</span></a>"#,
-            href, class, icon, html_escape(&name), size, modified
-        ));
-    }
-
-    // Generate sort links
-    let sort_link = |by: SortBy, label: &str| -> String {
-        let dir = if sort_by == by && sort_dir == SortDir::Asc { "desc" } else { "asc" };
-        let by_str = match by { SortBy::Name => "name", SortBy::Size => "size", SortBy::Modified => "modified" };
-        let arrow = if sort_by == by { if sort_dir == SortDir::Asc { " ↑" } else { " ↓" } } else { "" };
-        let active = if sort_by == by { " active" } else { "" };
-        format!(r#"<a href="?sort={}&dir={}" class="sort{}">{}{}</a>"#, by_str, dir, active, label, arrow)
-    };
-
-    format!(r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Index of {path_display}</title>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-:root{{--bg:#fafbfc;--card:#fff;--border:#e1e4e8;--text:#24292e;--text2:#586069;--hover:#f6f8fa;--accent:#0366d6;--radius:8px}}
-@media(prefers-color-scheme:dark){{:root{{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--text2:#8b949e;--hover:#21262d;--accent:#58a6ff}}}}
-body{{font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,sans-serif;background:var(--bg);color:var(--text);padding:2rem;min-height:100vh}}
-.container{{max-width:900px;margin:0 auto}}
-h1{{font-size:1.25rem;font-weight:500;padding:1rem 0;border-bottom:1px solid var(--border);margin-bottom:1rem;word-break:break-all}}
-.header{{display:flex;gap:1rem;padding:.75rem 1rem;font-size:.75rem;color:var(--text2);text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid var(--border)}}
-.header .name{{flex:1}}
-.header .size,.header .modified{{width:100px;text-align:right}}
-.header a{{color:var(--text2);text-decoration:none}}
-.header a:hover,.header a.active{{color:var(--accent)}}
-.list{{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}}
-.entry{{display:flex;align-items:center;gap:.75rem;padding:.75rem 1rem;text-decoration:none;color:var(--text);border-bottom:1px solid var(--border);transition:background .1s}}
-.entry:last-child{{border-bottom:none}}
-.entry:hover{{background:var(--hover)}}
-.entry .icon{{width:1.5rem;text-align:center;flex-shrink:0}}
-.entry .name{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
-.entry .size,.entry .modified{{width:100px;text-align:right;color:var(--text2);font-size:.875rem;flex-shrink:0}}
-.entry.dir .name{{font-weight:500}}
-.search{{margin-bottom:1rem}}
-.search input{{width:100%;padding:.625rem 1rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--card);color:var(--text);font-size:1rem;outline:none}}
-.search input:focus{{border-color:var(--accent)}}
-.search input::placeholder{{color:var(--text2)}}
-.empty{{padding:3rem;text-align:center;color:var(--text2)}}
-@media(max-width:600px){{
-  body{{padding:1rem}}
-  .entry .modified{{display:none}}
-  .header .modified{{display:none}}
-  .entry .size{{width:70px}}
-  .header .size{{width:70px}}
-}}
-</style>
-</head>
-<body>
-<div class="container">
-<h1>Index of {path_display}</h1>
-<div class="search"><input type="text" id="q" placeholder="Filter files..." autocomplete="off"></div>
-<div class="list">
-<div class="header"><span class="name">{}</span><span class="size">{}</span><span class="modified">{}</span></div>
-{parent_link}{rows}
-</div>
-</div>
-<script>
-(function(){{
-var q=document.getElementById('q'),entries=document.querySelectorAll('.entry:not(.parent)');
-q.oninput=function(){{var v=this.value.toLowerCase();entries.forEach(function(e){{e.style.display=e.textContent.toLowerCase().indexOf(v)>-1?'':'none'}})}};
-q.onkeydown=function(e){{if(e.key==='Enter'){{var vis=[].filter.call(entries,function(el){{return el.style.display!=='none'}});if(vis.length===1)vis[0].click()}}}}
-}})();
-</script>
-</body>
-</html>"##,
-        sort_link(SortBy::Name, "Name"),
-        sort_link(SortBy::Size, "Size"),
-        sort_link(SortBy::Modified, "Modified"),
-    )
-}
-
-fn get_file_icon(name: &str) -> &'static str {
-    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        // Archives
-        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" => "📦",
-        // Images
-        "jpg" | "jpeg" | "png" | "gif" | "svg" | "webp" | "ico" | "bmp" => "🖼️",
-        // Video
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" => "🎬",
-        // Audio
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => "🎵",
-        // Documents
-        "pdf" => "📕",
-        "doc" | "docx" | "odt" => "📘",
-        "xls" | "xlsx" | "ods" => "📗",
-        "ppt" | "pptx" | "odp" => "📙",
-        // Code
-        "rs" | "go" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "java" | "rb" | "php" | "swift" | "kt" => "📜",
-        "html" | "htm" | "css" | "scss" | "sass" | "less" => "🌐",
-        "json" | "yaml" | "yml" | "toml" | "xml" => "⚙️",
-        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => "⚡",
-        // Text
-        "txt" | "md" | "markdown" | "rst" | "log" => "📄",
-        // Executables
-        "exe" | "msi" | "app" | "dmg" | "deb" | "rpm" => "⚙️",
-        // Default
-        _ => "📄",
-    }
 }
 
 /// The file name, relative to the root, that a request path stands for. Has no `..`.
@@ -847,7 +570,7 @@ fn resolve_path(root: &Path, request_path: &str) -> Result<PathBuf, StaticFileEr
 /// The URI path may mix encodings (`Peter's%20things` vs `Peter%27s%20things`)
 /// because `'` and `+` are allowed unencoded in RFC 3986 paths. Decoding per
 /// segment yields the filesystem names we then re-encode for hrefs.
-fn decode_path_segments(path: &str) -> Vec<Cow<'_, [u8]>> {
+pub(crate) fn decode_path_segments(path: &str) -> Vec<Cow<'_, [u8]>> {
     path.split('/').filter(|s| !s.is_empty()).map(decode).collect()
 }
 
@@ -856,7 +579,7 @@ fn decode_path_segments(path: &str) -> Vec<Cow<'_, [u8]>> {
 /// Every segment is percent-encoded so the result never contains raw spaces,
 /// apostrophes, `+`, `&`, `#`, or `?`. Callers must not pass already-encoded
 /// segments (decode first) or `%` itself will be double-encoded.
-fn encode_absolute_path<S: AsRef<[u8]>>(segments: &[S], trailing_slash: bool) -> String {
+pub(crate) fn encode_absolute_path<S: AsRef<[u8]>>(segments: &[S], trailing_slash: bool) -> String {
     if segments.is_empty() {
         return "/".to_string();
     }
@@ -878,7 +601,7 @@ fn encode_absolute_path<S: AsRef<[u8]>>(segments: &[S], trailing_slash: bool) ->
 /// Encodes every byte except the "unreserved" set (ALPHA / DIGIT / `-` `.` `_` `~`).
 /// This is what a compliant directory index does so that filenames containing
 /// spaces, `?`, `#`, `+`, `&`, or non-ASCII bytes produce working links.
-fn percent_encode_segment(s: impl AsRef<[u8]>) -> String {
+pub(crate) fn percent_encode_segment(s: impl AsRef<[u8]>) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let s = s.as_ref();
     let mut out = String::with_capacity(s.len());
@@ -1358,6 +1081,8 @@ mod tests {
             index: vec!["index.html".to_string(), "index.htm".to_string()],
             send_gzip: true,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1373,6 +1098,8 @@ mod tests {
             index: vec!["index.html".to_string()],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1479,6 +1206,8 @@ mod tests {
             index: vec!["index.html".to_string()],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1501,6 +1230,8 @@ mod tests {
             index: vec!["index.html".to_string()],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1522,6 +1253,8 @@ mod tests {
             index: vec!["index.html".to_string()],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1550,6 +1283,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1585,6 +1320,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1620,6 +1357,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1665,6 +1404,8 @@ mod tests {
             index: vec![],
             send_gzip: true,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1706,6 +1447,8 @@ mod tests {
             index: vec![],
             send_gzip: true,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1742,6 +1485,8 @@ mod tests {
             index: vec!["index.html".to_string()],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -1814,127 +1559,6 @@ mod tests {
 
         // No match - return original
         assert_eq!(strip_route("/other/path", "/yolo"), "/other/path");
-    }
-
-    #[test]
-    fn test_format_size() {
-        assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(500), "500 B");
-        assert_eq!(format_size(1024), "1.0 KB");
-        assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_size(1048576), "1.0 MB");
-        assert_eq!(format_size(1073741824), "1.0 GB");
-    }
-
-    #[test]
-    fn test_parse_sort_params() {
-        assert_eq!(parse_sort_params(""), (SortBy::Name, SortDir::Asc));
-        assert_eq!(parse_sort_params("sort=size"), (SortBy::Size, SortDir::Asc));
-        assert_eq!(parse_sort_params("sort=modified&dir=desc"), (SortBy::Modified, SortDir::Desc));
-        assert_eq!(parse_sort_params("dir=desc&sort=name"), (SortBy::Name, SortDir::Desc));
-        assert_eq!(parse_sort_params("sort=invalid"), (SortBy::Name, SortDir::Asc));
-    }
-
-    #[test]
-    fn test_html_escape() {
-        assert_eq!(html_escape("hello"), "hello");
-        assert_eq!(html_escape("<script>"), "&lt;script&gt;");
-        assert_eq!(html_escape("a & b"), "a &amp; b");
-        assert_eq!(html_escape("\"quoted\""), "&quot;quoted&quot;");
-        assert_eq!(html_escape("<a href=\"x\">test</a>"), "&lt;a href=&quot;x&quot;&gt;test&lt;/a&gt;");
-    }
-
-    #[test]
-    fn test_get_file_icon() {
-        assert_eq!(get_file_icon("archive.zip"), "📦");
-        assert_eq!(get_file_icon("image.png"), "🖼️");
-        assert_eq!(get_file_icon("video.mp4"), "🎬");
-        assert_eq!(get_file_icon("audio.mp3"), "🎵");
-        assert_eq!(get_file_icon("document.pdf"), "📕");
-        assert_eq!(get_file_icon("code.rs"), "📜");
-        assert_eq!(get_file_icon("page.html"), "🌐");
-        assert_eq!(get_file_icon("config.json"), "⚙️");
-        assert_eq!(get_file_icon("script.sh"), "⚡");
-        assert_eq!(get_file_icon("readme.txt"), "📄");
-        assert_eq!(get_file_icon("unknown.xyz"), "📄");
-    }
-
-    #[test]
-    fn test_render_directory_html_basic() {
-        let entries = vec![
-            DirEntry { name: "folder".into(), is_dir: true, size: 0, modified: Some(1700000000) },
-            DirEntry { name: "file.txt".into(), is_dir: false, size: 1024, modified: Some(1700000000) },
-        ];
-        let html = render_directory_html("/test", &entries, SortBy::Name, SortDir::Asc);
-
-        assert!(html.contains("Index of /test"));
-        assert!(html.contains("folder"));
-        assert!(html.contains("file.txt"));
-        assert!(html.contains("📁")); // folder icon
-        assert!(html.contains("📄")); // file icon
-        assert!(html.contains("1.0 KB")); // file size
-    }
-
-    #[test]
-    fn test_render_directory_html_escapes_xss() {
-        let entries = vec![
-            DirEntry { name: "<script>alert('xss')</script>".into(), is_dir: false, size: 0, modified: None },
-        ];
-        let html = render_directory_html("/test", &entries, SortBy::Name, SortDir::Asc);
-
-        assert!(!html.contains("<script>alert"));
-        assert!(html.contains("&lt;script&gt;"));
-    }
-
-    #[test]
-    fn test_render_directory_html_parent_link() {
-        let entries = vec![];
-
-        // Root should not have parent link
-        let html_root = render_directory_html("/", &entries, SortBy::Name, SortDir::Asc);
-        assert!(!html_root.contains("class=\"entry parent\""));
-
-        // Non-root should have parent link
-        let html_sub = render_directory_html("/foo/bar", &entries, SortBy::Name, SortDir::Asc);
-        assert!(html_sub.contains("class=\"entry parent\""));
-        assert!(html_sub.contains("href=\"/foo/\""));
-    }
-
-    #[test]
-    fn test_render_directory_html_encodes_special_chars_in_base_path() {
-        let entries = vec![
-            DirEntry { name: "note.txt".into(), is_dir: false, size: 4, modified: None },
-            DirEntry { name: "more+stuff".into(), is_dir: true, size: 0, modified: None },
-        ];
-
-        // Mixed encoding in the current path (literal `'`, encoded space) must
-        // still produce fully percent-encoded hrefs. `&#39;` is not acceptable:
-        // the `#` starts a URL fragment.
-        for current in ["/Peter's%20things", "/Peter's%20things/", "/Peter%27s%20things/"] {
-            let html = render_directory_html(current, &entries, SortBy::Name, SortDir::Asc);
-            assert!(
-                html.contains("href=\"/Peter%27s%20things/note.txt\""),
-                "missing encoded file href in listing of {current}: {html}"
-            );
-            assert!(
-                html.contains("href=\"/Peter%27s%20things/more%2Bstuff/\""),
-                "missing encoded dir href in listing of {current}: {html}"
-            );
-            for href in extract_hrefs(&html) {
-                assert!(
-                    !href.contains("&#"),
-                    "href must be percent-encoded, not HTML-entity-encoded: {href}"
-                );
-                assert!(
-                    !href.contains('\''),
-                    "href must not contain a raw apostrophe: {href}"
-                );
-            }
-            assert!(
-                html.contains("href=\"/\""),
-                "parent link should be root for {current}"
-            );
-        }
     }
 
     fn extract_hrefs(html: &str) -> Vec<String> {
@@ -2010,6 +1634,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: true,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -2078,6 +1704,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: true,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -2151,7 +1779,7 @@ mod tests {
         }
         let note_href = hrefs
             .iter()
-            .find(|h| h.contains("note.txt"))
+            .find(|h| h.ends_with("/note.txt"))
             .unwrap_or_else(|| panic!("note.txt href missing from {hrefs:?}"));
         assert_eq!(note_href, "/Peter%27s%20things/note.txt");
         let file_response = serve_static(
@@ -2179,6 +1807,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: true,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/files/".to_string(),
         };
 
@@ -2229,6 +1859,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: true,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         });
 
@@ -2315,6 +1947,8 @@ mod tests {
             index: vec![], // No index files, will show listing
             send_gzip: false,
             dirlisting: true,  // Enable directory listing
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -2349,6 +1983,8 @@ mod tests {
             index: vec!["index.html".to_string()], // Index that doesn't exist
             send_gzip: false,
             dirlisting: false,  // Directory listing disabled
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -2368,28 +2004,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_directory_listing_hides_hidden_files() {
-        let temp_dir = std::env::temp_dir().join("pyx_test_hidden_files");
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-        let _ = tokio::fs::create_dir_all(&temp_dir).await;
-
-        let _ = tokio::fs::write(temp_dir.join("visible.txt"), "visible").await;
-        let _ = tokio::fs::write(temp_dir.join(".hidden"), "hidden").await;
-
-        // Test the render function directly instead
-        let entries = vec![
-            DirEntry { name: "visible.txt".into(), is_dir: false, size: 7, modified: None },
-        ];
-        let html = render_directory_html("/", &entries, SortBy::Name, SortDir::Asc);
-
-        assert!(html.contains("visible.txt"));
-        assert!(!html.contains(".hidden"));
-
-        // Cleanup
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    }
-
-    #[tokio::test]
     async fn test_directory_listing_with_sort() {
         let temp_dir = std::env::temp_dir().join("pyx_test_dir_sort");
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -2403,6 +2017,8 @@ mod tests {
             index: vec![],
             send_gzip: false,
             dirlisting: true,  // Enable directory listing
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
@@ -2434,6 +2050,8 @@ mod tests {
             index: vec!["index.html".to_string()],
             send_gzip: false,
             dirlisting: false,
+            styles: Default::default(),
+            nested: Vec::new(),
             prefix: "/".to_string(),
         };
 
